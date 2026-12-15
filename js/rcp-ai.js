@@ -55,10 +55,15 @@
     return VISION_MODEL_HINTS.some((h) => n.includes(h));
   }
 
-  // Hosted version: AI keys live on the server, so the browser never needs (or sees) a key
+  // Hosted version: supports either server-configured keys or each user's own API key
   let hostedMode = false;
-  function setHosted(on) { hostedMode = !!on; }
+  let hostedProviders = {};
+  function setHosted(on, providers = null) {
+    hostedMode = !!on;
+    hostedProviders = providers && typeof providers === 'object' ? providers : {};
+  }
   function isHosted() { return hostedMode; }
+  function useServerKey(provider) { return !!(hostedMode && hostedProviders && hostedProviders[provider]); }
 
   function isLocalServerMode() {
     return global.location && (global.location.protocol === 'http:' || global.location.protocol === 'https:');
@@ -118,7 +123,7 @@
   async function listModels(cfg) {
     const provider = cfg.provider;
     const base = cleanEndpoint(cfg);
-    const apiKey = hostedMode ? 'server-managed' : (cfg.apiKey || '').trim();
+    const apiKey = useServerKey(provider) ? 'server-managed' : (cfg.apiKey || '').trim();
 
     let list = [];
     if (provider === 'ollama') {
@@ -167,7 +172,7 @@
   async function sendVisionOrText(cfg, promptText, dataUrlOrNull) {
     const provider = cfg.provider;
     const base = cleanEndpoint(cfg);
-    const apiKey = hostedMode ? 'server-managed' : (cfg.apiKey || '').trim();
+    const apiKey = useServerKey(provider) ? 'server-managed' : (cfg.apiKey || '').trim();
     const model = (cfg.model || '').trim() || PROVIDERS[provider]?.defaultModel || '';
 
     if (PROVIDERS[provider]?.needsKey && !apiKey) {

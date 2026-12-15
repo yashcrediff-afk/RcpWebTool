@@ -39,8 +39,10 @@ for (const part of String(process.env.RCP_USERS || '').split(/[;\n]+/)) {
   const i = part.indexOf('=');
   if (i > 0) USERS.set(part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim());
 }
+const HAS_SERVER_KEYS = Object.values(SERVER_KEYS).some(Boolean);
+const AUTH_ENABLED = HOSTED && (USERS.size > 0 || HAS_SERVER_KEYS);
 let hostedConfigError = '';
-if (HOSTED) {
+if (AUTH_ENABLED) {
   const problems = [];
   if (!/^https:\/\//.test(PUBLIC_ORIGIN) && !/^http:\/\/localhost/.test(PUBLIC_ORIGIN)) problems.push('RCP_PUBLIC_ORIGIN must be your https:// address');
   if (SESSION_SECRET.length < 32) problems.push('RCP_SESSION_SECRET must be at least 32 characters');
@@ -610,18 +612,39 @@ function isAllowedTarget(urlStr) {
 function prepareUpstream(targetUrl, headers) {
   if (!HOSTED) return { url: targetUrl, headers: headers || {} };
   const u = new URL(targetUrl);
-  const key = SERVER_KEYS[u.hostname];
-  if (!key) throw new Error('This AI provider is not configured on the server.');
-  const h = {};
   const src = headers || {};
+  const serverKey = SERVER_KEYS[u.hostname] || '';
+  const queryKey = u.searchParams.get('key') || '';
+  const hdrKey = src['x-api-key'] || src['X-Api-Key'] || '';
+  const authHdr = src.authorization || src.Authorization || '';
+  const clientBearer = authHdr.replace(/^Bearer\s+/i, '').trim();
+  const isManaged = queryKey === 'server-managed' || hdrKey === 'server-managed' || clientBearer === 'server-managed';
+
+  const h = {};
   for (const name of Object.keys(src)) {
     const l = name.toLowerCase();
-    if (l === 'content-type' || l === 'anthropic-version') h[name] = src[name]; // never forward client auth headers
+    if (l === 'content-type' || l === 'anthropic-version') h[name] = src[name];
   }
-  u.searchParams.delete('key');
-  if (u.hostname === 'generativelanguage.googleapis.com') u.searchParams.set('key', key);
-  else if (u.hostname === 'api.anthropic.com') h['x-api-key'] = key;
-  else h.Authorization = `Bearer ${key}`;
+
+  if (serverKey && (isManaged || (!queryKey && !hdrKey && !clientBearer))) {
+    u.searchParams.delete('key');
+    if (u.hostname === 'generativelanguage.googleapis.com') u.searchParams.set('key', serverKey);
+    else if (u.hostname === 'api.anthropic.com') h['x-api-key'] = serverKey;
+    else h.Authorization = `Bearer ${serverKey}`;
+  } else {
+    if (isManaged) throw new Error('Enter your own API key for this provider.');
+    if (hdrKey) h['x-api-key'] = hdrKey;
+    if (authHdr) h.Authorization = authHdr;
+    if (u.hostname === 'generativelanguage.googleapis.com' && !u.searchParams.get('key')) {
+      throw new Error('Enter your own Gemini API key.');
+    }
+    if (u.hostname === 'api.anthropic.com' && !h['x-api-key']) {
+      throw new Error('Enter your own Anthropic API key.');
+    }
+    if ((u.hostname === 'api.openai.com' || u.hostname === 'openrouter.ai') && !h.Authorization && u.hostname !== 'openrouter.ai') {
+      throw new Error('Enter your own OpenAI API key.');
+    }
+  }
   return { url: u.toString(), headers: h };
 }
 
@@ -740,17 +763,20 @@ async function requestHandler(req, res) {
       return;
     }
     const relForAuth = rawUrl === '/' ? 'index.html' : rawUrl.replace(/^\/+/, '');
-    sessionUser = readSession(req);
-    if (!sessionUser && !PUBLIC_STATIC.test(relForAuth)) {
-      if (rawUrl.startsWith('/api/')) sendJson(res, 401, { error: 'Please sign in.' });
-      else { res.writeHead(302, { Location: '/login.html' }); res.end(); }
-      return;
+    if (AUTH_ENABLED) {
+      sessionUser = readSession(req);
+      if (!sessionUser && !PUBLIC_STATIC.test(relForAuth)) {
+        if (rawUrl.startsWith('/api/')) sendJson(res, 401, { error: 'Please sign in.' });
+        else { res.writeHead(302, { Location: '/login.html' }); res.end(); }
+        return;
+      }
     }
   }
 
   if (rawUrl === '/api/me' && req.method === 'GET') {
     sendJson(res, 200, {
       mode: HOSTED ? 'hosted' : 'local',
+      auth: AUTH_ENABLED,
       user: sessionUser,
       providers: HOSTED ? Object.fromEntries([['gemini', !!SERVER_KEYS['generativelanguage.googleapis.com']], ['openai', !!SERVER_KEYS['api.openai.com']], ['claude', !!SERVER_KEYS['api.anthropic.com']], ['openrouter', !!SERVER_KEYS['openrouter.ai']]]) : null
     });
@@ -812,7 +838,7 @@ async function requestHandler(req, res) {
       }
       const method = (payload.method || 'POST').toUpperCase();
       const bodyStr = payload.body != null ? (typeof payload.body === 'string' ? payload.body : JSON.stringify(payload.body)) : undefined;
-      if (HOSTED && rateLimited('ai:' + sessionUser, AI_RATE_PER_10MIN, 10 * 60e3)) {
+      if (HOSTED && rateLimited('ai:' + (sessionUser || clientIp(req)), AI_RATE_PER_10MIN, 10 * 60e3)) {
         sendJson(res, 429, { error: 'AI request limit reached for now. Please wait a few minutes.' });
         return;
       }

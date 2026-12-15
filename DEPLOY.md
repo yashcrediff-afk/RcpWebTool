@@ -3,16 +3,11 @@
 The hosted version needs a login, keeps AI keys on the server, and runs behind HTTPS.
 The local version (`Start-RcpWebTool.bat`) is unchanged.
 
-## Option A: Free Hosting on Vercel
+## Option A: Free Hosting on Vercel (Users bring their own free API key)
 1. Push this `RcpWebTool` folder to GitHub.
 2. Import the repository at https://vercel.com (**Framework Preset: Other**).
-3. Add Environment Variables in Vercel Project Settings:
-   - `RCP_MODE` = `hosted`
-   - `RCP_PUBLIC_ORIGIN` = `https://<your-project>.vercel.app` (no trailing slash)
-   - `RCP_SESSION_SECRET` = random 32+ characters
-   - `RCP_USERS` = output from `node make-user.js admin`
-   - `GEMINI_API_KEY` (or `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY`)
-4. Deploy. `vercel.json` + `api/index.js` handle login, CSP, and `/api/ai/proxy` automatically (`maxDuration: 60s`).
+3. Click **Deploy** — **no environment variables are required** when each user enters their own Gemini / OpenAI / Claude / OpenRouter API key in **AI Detect → Use AI in RCP**.
+4. *(Optional)* To restrict access with a login screen or supply a shared team API key, add `RCP_USERS`, `RCP_SESSION_SECRET`, `RCP_PUBLIC_ORIGIN`, and `GEMINI_API_KEY` in Vercel Environment Variables.
 
 ## Option B: Self-Hosting with Docker (any Linux server)
 1. Copy this folder to the server.

@@ -888,24 +888,22 @@
     try { me = await (await fetch('/api/me', { cache: 'no-store' })).json(); } catch { /* offline: stay in local mode */ }
 
     if (me.mode === 'hosted') {
-      AI.setHosted(true);
+      AI.setHosted(true, me.providers || {});
       state.hostedProviders = me.providers || {};
       // Local-machine features do not exist on a hosted server
-      for (const id of ['tabAiDesktop', 'paneAiDesktop', 'aiApiKeyWrap']) {
+      for (const id of ['tabAiDesktop', 'paneAiDesktop']) {
         const el = $(id);
         if (el) el.style.display = 'none';
       }
       const sel = $('aiProvider');
       if (sel) {
         for (const o of Array.from(sel.options)) {
-          const ok = me.providers && me.providers[o.value];
-          if (!ok) o.remove();
+          if (o.value === 'ollama' || o.value === 'lmstudio') o.remove();
         }
-        if (sel.options.length === 0) {
-          setStatus('No AI provider is configured on the server. Ask your admin, or draw rooms manually.');
-        } else if (!Array.from(sel.options).some((o) => o.value === sel.value)) {
-          sel.value = sel.options[0].value;
-          sel.dispatchEvent(new Event('change'));
+        if (!Array.from(sel.options).some((o) => o.value === sel.value) && sel.options.length > 0) {
+          const pref = Array.from(sel.options).find((o) => o.value === 'gemini') || sel.options[0];
+          sel.value = pref.value;
+          try { localStorage.setItem('rcp_ai_provider', sel.value); } catch { /* ignore */ }
         }
       }
       if (me.user && $('lblUser')) {
@@ -1879,20 +1877,23 @@
     function syncAiProviderFields(prov) {
       const meta = AI.PROVIDERS[prov] || AI.PROVIDERS.ollama;
       const cfg = loadAiConfig(prov);
+      const serverManaged = AI.isHosted() && !!(state.hostedProviders && state.hostedProviders[prov]);
       $('aiEndpointWrap').style.display = meta.hasEndpoint ? 'flex' : 'none';
-      $('aiApiKeyWrap').style.display = meta.needsKey ? 'flex' : 'none';
+      $('aiApiKeyWrap').style.display = meta.needsKey && !serverManaged ? 'flex' : 'none';
       $('aiEndpoint').value = cfg.endpoint;
       $('aiApiKey').value = cfg.apiKey;
       $('aiProviderHint').textContent =
-        prov === 'openai' && AI.isHosted()
-          ? 'Uses the OpenAI API configured by your administrator.'
-          : prov === 'openai'
-            ? 'Requires an OpenAI API key with API billing enabled. A ChatGPT subscription does not include API usage.'
-          : prov === 'ollama'
-            ? 'Runs locally on this PC. Install Ollama and a vision model; no API key is needed.'
-            : prov === 'lmstudio'
-              ? "Runs locally on this PC. Start LM Studio's local server and load a vision model."
-              : '';
+        serverManaged
+          ? `Uses the ${meta.label} key configured by your administrator.`
+          : prov === 'gemini'
+            ? 'Free tier available at Google AI Studio (aistudio.google.com/apikey). Your key stays in your browser only.'
+            : prov === 'openai'
+              ? 'Requires an OpenAI API key with API billing enabled. A ChatGPT subscription does not include API usage.'
+            : prov === 'ollama'
+              ? 'Runs locally on this PC. Install Ollama and a vision model; no API key is needed.'
+              : prov === 'lmstudio'
+                ? "Runs locally on this PC. Start LM Studio's local server and load a vision model."
+                : 'Enter your API key (stored only in your browser).';
       const defaults = RECOMMENDED_MODELS[prov] || [meta.defaultModel];
       const list = cfg.model && !defaults.includes(cfg.model) ? [cfg.model, ...defaults] : defaults;
       populateModelSelect(list, cfg.model || defaults[0]);
