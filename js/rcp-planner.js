@@ -1548,6 +1548,8 @@
         Detectors: []
       };
       const roomFixtures = [];
+      const expectedByCat = new Map();
+      let hasUnplacedMep = false;
 
       if (!room.skipped && match.kind !== MatchKind.None) {
         for (const category of RcpCategory.PlacementOrder) {
@@ -1568,6 +1570,11 @@
             ideals = snapWholeLines(ideals, pts, rule, snapGridMm);
           }
 
+          const eligibleIdeals = ideals.filter((ideal) => !blockedPolys.some((bp) => Geo.pointInPolygon(ideal, bp)));
+          const desiredCount = eligibleIdeals.length || (ideals.length === 0 ? 1 : 0);
+          const expected = Math.min(desiredCount, rule.maxPerRoom > 0 ? rule.maxPerRoom : Infinity);
+          expectedByCat.set(category, expected);
+
           for (const ideal of ideals) {
             if (rule.maxPerRoom > 0 && roomPlacedByCat[category].length >= rule.maxPerRoom) break;
             // Drop ideals whose grid location sits inside an overlapping sub-room rather than shifting them awkwardly into adjacent aisles
@@ -1586,12 +1593,6 @@
             );
             if (blockedPolys.some((bp) => Geo.pointInPolygon(placed.point, bp))) continue;
             if (!placed.clear) {
-              const key = `${room.id}:${category}`;
-              unplacedFixtures.set(key, {
-                roomId: room.id,
-                roomName: room.name || room.id,
-                category
-              });
               continue;
             }
             roomPlacedByCat[category].push(placed.point);
@@ -1620,12 +1621,18 @@
             roomFixtures.push(fx);
             fixtures.push(fx);
           }
+          if (
+            category !== RcpCategory.Lights &&
+            roomFixtures.filter((f) => f.category === category).length < expected
+          ) {
+            hasUnplacedMep = true;
+          }
         }
 
         // If a compact room (<= 6 m2 like Utility) had any unplaced clearance conflict, re-spread MEP services cleanly
         if (
           areaM2 <= 6.0 &&
-          Array.from(unplacedFixtures.values()).some((f) => f.roomId === room.id && f.category !== RcpCategory.Lights)
+          hasUnplacedMep
         ) {
           const lightOnly = roomFixtures.filter((f) => f.category === RcpCategory.Lights);
           const idRef = { val: nextId };
@@ -1662,6 +1669,23 @@
         }
       }
 
+      for (const [category, expected] of expectedByCat) {
+        const placedCount = roomFixtures.filter((f) => f.category === category).length;
+        const missingCount = expected - placedCount;
+        const key = `${room.id}:${category}`;
+        if (missingCount > 0) {
+          unplacedFixtures.set(key, {
+            roomId: room.id,
+            roomName: room.name || room.id,
+            category,
+            missingCount,
+            placedCount
+          });
+        } else {
+          unplacedFixtures.delete(key);
+        }
+      }
+
       roomResults.push({
         roomId: room.id,
         roomName: room.name || room.id,
@@ -1687,12 +1711,16 @@
 
     const issues = checkLayout(rooms, beds, fixtures, ruleSet, options.isOnWall);
     for (const unplaced of unplacedFixtures.values()) {
-      if (fixtures.some((fx) => fx.roomId === unplaced.roomId && fx.category === unplaced.category)) continue;
+      const count = unplaced.missingCount || 1;
+      const noun = count === 1
+        ? RcpCategory.singular(unplaced.category).toLowerCase()
+        : unplaced.category.toLowerCase();
+      const placed = unplaced.placedCount ? ` (${unplaced.placedCount} placed)` : '';
       issues.push({
         severity: 'Warning',
         kind: 'Unplaced',
         ...unplaced,
-        message: `No ${RcpCategory.singular(unplaced.category)} was placed because the required wall and clearance distances could not be maintained.`
+        message: `Could not place ${count} ${noun}${placed} because the required wall, fitting and bed clearances could not be maintained. Check the detected room outline and bed.`
       });
     }
     return { roomResults, fixtures, issues };

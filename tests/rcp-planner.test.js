@@ -35,6 +35,17 @@ test('does not draw fittings when a rectangular room cannot meet required distan
   assert.ok(!result.issues.some((issue) => ['Wall', 'Clash', 'Spacing'].includes(issue.kind)));
 });
 
+test('reports a required bedroom diffuser when bed clearance leaves no legal position', () => {
+  const room = rectangleRoom('small-bedroom', 'Bedroom', 3000, 2600);
+  const bed = { centre: { x: 1500, y: 1300 }, lengthMm: 2000, widthMm: 1500, angleRad: 0 };
+  const result = Planner.generateLayout([room], [bed], rules);
+  const issue = result.issues.find((item) => item.kind === 'Unplaced' && item.category === 'Diffusers');
+
+  assert.equal(result.fixtures.filter((fixture) => fixture.category === 'Diffusers').length, 0);
+  assert.equal(issue.missingCount, 1);
+  assert.match(issue.message, /Check the detected room outline and bed/);
+});
+
 test('keeps rectangular living-room lights on a regular wall-clear grid', () => {
   const room = rectangleRoom('living', 'Living', 6000, 4500);
   const result = Planner.generateLayout([room], [], rules);
