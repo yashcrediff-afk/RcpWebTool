@@ -900,18 +900,20 @@
       const hostedNotice = $('hostedAiSetupNotice');
       if (hostedNotice) {
         hostedNotice.textContent = managedProviders.length > 0
-          ? `Automatic placement is ready with administrator-managed ${managedProviders.join(', ')} access.`
-          : 'Automatic placement needs an AI provider API key. Enter it once below; it stays in this browser. This site has no administrator-managed AI key. A ChatGPT subscription does not include API access.';
+          ? `Automatic placement is ready with ${managedProviders.join(', ')}. Choose a provider and run; no plan or AI reply copy/paste is needed.`
+          : 'One-time setup: choose an AI provider and enter its API key below. After that, the plan is sent directly for automatic room detection and RCP placement. The key is saved in this browser and sent only to the selected provider. A ChatGPT subscription does not include OpenAI API access.';
         hostedNotice.style.display = 'block';
         hostedNotice.style.borderColor = managedProviders.length > 0 ? 'rgba(16, 185, 129, 0.55)' : 'rgba(245, 158, 11, 0.55)';
         hostedNotice.style.color = managedProviders.length > 0 ? '#6ee7b7' : '#fcd34d';
       }
+      if ($('aiTabs')) $('aiTabs').style.display = 'none';
+      if ($('aiProviderSettings')) $('aiProviderSettings').style.gridTemplateColumns = '1fr';
       for (const id of ['desktopAppsCard', 'claudeExtCard']) {
         const el = $(id);
         if (el) el.style.display = 'none';
       }
-      if ($('tabAiDesktop')) $('tabAiDesktop').textContent = 'Manual AI websites';
       if ($('webExternalAiCard')) $('webExternalAiCard').style.display = 'flex';
+      if ($('btnRunAi')) $('btnRunAi').textContent = 'Analyze Plan & Place RCP';
       const sel = $('aiProvider');
       if (sel) {
         for (const o of Array.from(sel.options)) {
@@ -1902,13 +1904,14 @@
       const serverManaged = AI.isHosted() && !!(state.hostedProviders && state.hostedProviders[prov]);
       $('aiEndpointWrap').style.display = meta.hasEndpoint ? 'flex' : 'none';
       $('aiApiKeyWrap').style.display = meta.needsKey && !serverManaged ? 'flex' : 'none';
+      if ($('aiModelSettings')) $('aiModelSettings').style.display = AI.isHosted() ? 'none' : '';
       $('aiEndpoint').value = cfg.endpoint;
       $('aiApiKey').value = cfg.apiKey;
       $('aiProviderHint').textContent =
         serverManaged
           ? `Uses the ${meta.label} key configured by your administrator.`
           : prov === 'gemini'
-            ? 'Free tier available at Google AI Studio (aistudio.google.com/apikey). Your key stays in your browser only.'
+            ? 'Free tier available at Google AI Studio (aistudio.google.com/apikey). Your key is saved in this browser and sent directly to Google.'
             : prov === 'openai'
               ? 'Requires an OpenAI API key with API billing enabled. A ChatGPT subscription does not include API usage.'
             : prov === 'ollama'
@@ -1939,7 +1942,6 @@
     }
     $('tabAiDirect').addEventListener('click', () => setAiTab('direct'));
     $('tabAiDesktop').addEventListener('click', () => setAiTab('desktop'));
-    $('btnUseAutomaticAi')?.addEventListener('click', () => setAiTab('direct'));
 
     async function tryAutoFillLocalModels(prov) {
       if (prov !== 'ollama' && prov !== 'lmstudio') return;
