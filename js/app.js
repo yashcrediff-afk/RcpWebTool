@@ -885,7 +885,11 @@
   async function initModeAndBridge() {
     if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
     let me = { mode: 'local' };
-    try { me = await (await fetch('/api/me', { cache: 'no-store' })).json(); } catch { /* offline: stay in local mode */ }
+    try {
+      const r = await fetch('/api/me', { cache: 'no-store' });
+      if (r.status === 401) { location.replace('/login.html'); return; }
+      me = await r.json();
+    } catch { /* offline: stay in local mode */ }
 
     if (me.mode === 'hosted') {
       AI.setHosted(true, me.providers || {});
