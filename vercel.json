@@ -7,13 +7,15 @@
   },
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index?__path=/api/$1" },
+    { "source": "/mcp/(.*)", "destination": "/api/index?__path=/mcp/$1" },
     { "source": "/healthz", "destination": "/api/index?__path=/healthz" },
     { "source": "/favicon.ico", "destination": "/api/index?__path=/favicon.ico" },
     { "source": "/server.js", "destination": "/api/index?__path=/404" },
     { "source": "/package.json", "destination": "/api/index?__path=/404" },
     { "source": "/vercel.json", "destination": "/api/index?__path=/404" },
     { "source": "/DEPLOY.md", "destination": "/api/index?__path=/404" },
-    { "source": "/README.md", "destination": "/api/index?__path=/404" }
+    { "source": "/README.md", "destination": "/api/index?__path=/404" },
+    { "source": "/mcp-tools.js", "destination": "/api/index?__path=/404" }
   ],
   "headers": [
     {
@@ -23,7 +25,7 @@
         { "key": "X-Frame-Options", "value": "DENY" },
         { "key": "Referrer-Policy", "value": "no-referrer" },
         { "key": "Cross-Origin-Resource-Policy", "value": "same-origin" },
-        { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" },
+        { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://generativelanguage.googleapis.com https://api.openai.com https://api.anthropic.com https://openrouter.ai; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" },
         { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" }
       ]
     }

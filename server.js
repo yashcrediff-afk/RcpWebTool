@@ -126,7 +126,7 @@ const MIME_TYPES = {
 function installClaudeExtension() {
   const pkg = path.join(ROOT, 'Crediff-RCP.mcpb');
   if (!fs.existsSync(pkg)) {
-    if (Date.now() - bridge.mcpSeen < 45000) return { alreadyInstalled: true }; // this copy was started by the Claude extension
+    if (appIsLive('claude')) return { alreadyInstalled: true }; // this copy was started by the Claude extension
     throw new Error('Crediff-RCP.mcpb is missing from the RcpWebTool folder. Run: node build-extension.js');
   }
   let removedOld = false;
@@ -176,71 +176,105 @@ function findMsixAppIds() {
   return out;
 }
 
-function getMcpConfigStatus(appId) {
-  const home = os.homedir();
-  const appData = process.env.APPDATA || '';
-  const local = process.env.LOCALAPPDATA || '';
-  const hasServer = (file) => {
-    try {
-      if (!file || !fs.existsSync(file)) return false;
-      const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '') || '{}');
-      return !!(j.mcpServers && (j.mcpServers['crediff-rcp'] || j.mcpServers['Crediff-RCP']));
-    } catch { return false; }
-  };
-  if (appId === 'claude') {
-    if (Date.now() - bridge.mcpSeen < 45000) return { mcpCapable: true, mcpConfigured: true, liveConnected: true };
-    const cfgPaths = [path.join(appData, 'Claude', 'claude_desktop_config.json')];
-    try {
-      for (const d of fs.readdirSync(path.join(local, 'Packages'))) {
-        if (/^Claude_/i.test(d)) cfgPaths.push(path.join(local, 'Packages', d, 'LocalCache', 'Roaming', 'Claude', 'claude_desktop_config.json'));
-      }
-    } catch { /* ignore */ }
-    return { mcpCapable: true, mcpConfigured: cfgPaths.some(hasServer), liveConnected: false };
+// Which AI app is talking to mcp-server.js right now (from the MCP client name it reports)
+const MCP_CLIENT_MATCH = {
+  claude: /claude/i,
+  cursor: /cursor/i,
+  windsurf: /windsurf|codeium/i,
+  antigravity: /antigravity/i,
+  vscode: /visual studio code|vscode|copilot/i
+};
+function appIsLive(appId) {
+  const now = Date.now();
+  for (const [name, seen] of bridge.mcpClients) {
+    if (now - seen > 45000) continue;
+    if (appId === 'vscode' && /cursor/i.test(name)) continue;
+    if (MCP_CLIENT_MATCH[appId] && MCP_CLIENT_MATCH[appId].test(name)) return true;
   }
-  if (appId === 'cursor') return { mcpCapable: true, mcpConfigured: hasServer(path.join(home, '.cursor', 'mcp.json')), liveConnected: false };
-  if (appId === 'windsurf') return { mcpCapable: true, mcpConfigured: hasServer(path.join(home, '.codeium', 'windsurf', 'mcp_config.json')), liveConnected: false };
-  if (appId === 'antigravity') return { mcpCapable: true, mcpConfigured: hasServer(path.join(home, '.gemini', 'antigravity', 'mcp_config.json')), liveConnected: false };
-  return { mcpCapable: false, mcpConfigured: false, liveConnected: false };
+  // Older connector copies say hello without a client name: they are the Claude Desktop extension
+  return appId === 'claude' && now - bridge.mcpSeenAnon < 45000;
 }
 
-function configureMcpClient(appId) {
+// Node to start the connector with: the real node.exe, unless this server runs inside Claude's built-in Node
+const NODE_CMD = process.env.ELECTRON_RUN_AS_NODE ? 'node' : process.execPath;
+
+function mcpTargets(appId) {
   const home = os.homedir();
   const appData = process.env.APPDATA || '';
   const local = process.env.LOCALAPPDATA || '';
-  const mcpServerPath = path.join(ROOT, 'mcp-server.js');
-  const writeEntry = (cfgFile) => {
-    fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
-    let cfg = {};
-    if (fs.existsSync(cfgFile)) {
-      const raw = fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '').trim();
-      if (raw) cfg = JSON.parse(raw);
-    }
-    cfg.mcpServers = cfg.mcpServers || {};
-    cfg.mcpServers['crediff-rcp'] = { command: 'node', args: [mcpServerPath] };
-    fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2));
-  };
-  try {
-    if (appId === 'claude') {
-      if (Date.now() - bridge.mcpSeen < 45000) return true; // extension is already active
-      const targets = [path.join(appData, 'Claude', 'claude_desktop_config.json')];
-      try {
-        for (const d of fs.readdirSync(path.join(local, 'Packages'))) {
-          if (/^Claude_/i.test(d)) targets.push(path.join(local, 'Packages', d, 'LocalCache', 'Roaming', 'Claude', 'claude_desktop_config.json'));
-        }
-      } catch { /* ignore */ }
-      let wrote = false;
-      for (const f of targets) {
-        if (fs.existsSync(path.dirname(f)) || f.startsWith(path.join(appData, 'Claude'))) {
-          try { writeEntry(f); wrote = true; } catch { /* ignore */ }
-        }
+  if (appId === 'claude') {
+    const t = [path.join(appData, 'Claude', 'claude_desktop_config.json')];
+    try {
+      for (const d of fs.readdirSync(path.join(local, 'Packages'))) {
+        if (/^Claude_/i.test(d)) t.push(path.join(local, 'Packages', d, 'LocalCache', 'Roaming', 'Claude', 'claude_desktop_config.json'));
       }
-      return wrote;
-    }
-    if (appId === 'cursor') { writeEntry(path.join(home, '.cursor', 'mcp.json')); return true; }
-    if (appId === 'windsurf') { writeEntry(path.join(home, '.codeium', 'windsurf', 'mcp_config.json')); return true; }
-    if (appId === 'antigravity') { writeEntry(path.join(home, '.gemini', 'antigravity', 'mcp_config.json')); return true; }
-  } catch { /* ignore */ }
-  return false;
+    } catch { /* ignore */ }
+    return t.map((file) => ({ file, key: 'mcpServers' }));
+  }
+  if (appId === 'cursor') return [{ file: path.join(home, '.cursor', 'mcp.json'), key: 'mcpServers' }];
+  if (appId === 'windsurf') return [{ file: path.join(home, '.codeium', 'windsurf', 'mcp_config.json'), key: 'mcpServers' }];
+  if (appId === 'antigravity') return [{ file: path.join(home, '.gemini', 'antigravity', 'mcp_config.json'), key: 'mcpServers' }];
+  if (appId === 'vscode') {
+    const userDir = process.platform === 'win32'
+      ? path.join(appData, 'Code', 'User')
+      : process.platform === 'darwin'
+        ? path.join(home, 'Library', 'Application Support', 'Code', 'User')
+        : path.join(home, '.config', 'Code', 'User');
+    return [{ file: path.join(userDir, 'mcp.json'), key: 'servers', vscode: true }];
+  }
+  return [];
+}
+
+function readJsonFile(file) {
+  const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim();
+  if (!raw) return {};
+  try { return JSON.parse(raw); } catch {
+    // VS Code / Cursor allow comments and trailing commas in their JSON files
+    return JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/,\s*([}\]])/g, '$1'));
+  }
+}
+
+function mcpEntry(vscode) {
+  const e = { command: NODE_CMD, args: [path.join(ROOT, 'mcp-server.js')] };
+  return vscode ? { type: 'stdio', ...e } : e;
+}
+
+function getMcpConfigStatus(appId) {
+  const targets = mcpTargets(appId);
+  if (!targets.length) return { mcpCapable: false, mcpConfigured: false, liveConnected: false };
+  const live = appIsLive(appId);
+  const configured = live || targets.some(({ file, key }) => {
+    try {
+      if (!fs.existsSync(file)) return false;
+      const j = readJsonFile(file);
+      return !!(j[key] && (j[key]['crediff-rcp'] || j[key]['Crediff-RCP']));
+    } catch { return false; }
+  });
+  return { mcpCapable: true, mcpConfigured: configured, liveConnected: live };
+}
+
+// Adds (or updates) the "crediff-rcp" connector in the app's MCP settings file. Keeps a one-time backup.
+function configureMcpClient(appId) {
+  if (appId === 'claude' && appIsLive('claude')) return { ok: true, file: '' }; // the extension is already active
+  const written = [];
+  for (const { file, key, vscode } of mcpTargets(appId)) {
+    const dir = path.dirname(file);
+    const isMainClaude = appId === 'claude' && file.startsWith(path.join(process.env.APPDATA || '', 'Claude'));
+    if (appId === 'claude' && !fs.existsSync(dir) && !isMainClaude) continue;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      let cfg = {};
+      if (fs.existsSync(file)) {
+        cfg = readJsonFile(file);
+        if (!fs.existsSync(file + '.bak-rcp')) fs.copyFileSync(file, file + '.bak-rcp');
+      }
+      cfg[key] = cfg[key] || {};
+      cfg[key]['crediff-rcp'] = mcpEntry(vscode);
+      fs.writeFileSync(file, JSON.stringify(cfg, null, 2));
+      written.push(file);
+    } catch { /* try the next location */ }
+  }
+  return { ok: written.length > 0, file: written[0] || '' };
 }
 
 function discoverDesktopApps() {
@@ -258,6 +292,8 @@ function discoverDesktopApps() {
     { id: 'windsurf', name: 'Windsurf', rawPath: '%LOCALAPPDATA%\\Programs\\Windsurf\\Windsurf.exe', procHints: ['Windsurf'] },
     { id: 'vscode', name: 'VS Code', rawPath: '%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe', procHints: ['Code'] },
     { id: 'vscode', name: 'VS Code', rawPath: '%ProgramFiles%\\Microsoft VS Code\\Code.exe', procHints: ['Code'] },
+    { id: 'windsurf', name: 'Windsurf', rawPath: '%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Windsurf\\Windsurf.lnk', procHints: ['Windsurf'] },
+    { id: 'cursor', name: 'Cursor', rawPath: '%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Cursor\\Cursor.lnk', procHints: ['Cursor'] },
     { id: 'ollama', name: 'Ollama', rawPath: '%LOCALAPPDATA%\\Programs\\Ollama\\ollama app.exe', procHints: ['ollama app', 'ollama'] },
     { id: 'ollama', name: 'Ollama', rawPath: '%ProgramFiles%\\Ollama\\ollama app.exe', procHints: ['ollama app', 'ollama'] },
     { id: 'lmstudio', name: 'LM Studio', rawPath: '%LOCALAPPDATA%\\LM-Studio\\LM Studio.exe', procHints: ['LM Studio'] },
@@ -289,7 +325,7 @@ function launchDesktopAppWithPrompt(payload) {
 
   let configuredMcp = false;
   if (app.mcpCapable) {
-    configuredMcp = configureMcpClient(app.id);
+    configuredMcp = app.mcpConfigured || configureMcpClient(app.id).ok;
   }
 
   let savedPngPath = '';
@@ -407,7 +443,7 @@ function readJsonBody(req) {
   });
 }
 
-const BUILD = 'rcp-2026-12-15l';
+const BUILD = 'rcp-2026-12-15n';
 // Detects when server.js on disk is newer than the code this process is running.
 function fileHash(f) {
   try { return crypto.createHash('sha1').update(fs.readFileSync(f)).digest('hex'); } catch { return ''; }
@@ -426,7 +462,7 @@ function sendJson(res, status, obj) {
 
 
 // ---------- MCP bridge: lets Claude (via mcp-server.js) read the plan and place rooms/RCP in the open page ----------
-const bridge = { mcpSeen: 0, plan: null, activeClientId: '', cmdSeq: 0, queue: [], pollWaiters: [], results: new Map(), resultWaiters: new Map(), lastPoll: 0 };
+const bridge = { mcpSeen: 0, mcpSeenAnon: 0, mcpClients: new Map(), plan: null, activeClientId: '', cmdSeq: 0, queue: [], pollWaiters: [], results: new Map(), resultWaiters: new Map(), lastPoll: 0 };
 
 function bridgeDeliver() {
   while (bridge.queue.length > 0 && bridge.pollWaiters.length > 0) {
@@ -457,7 +493,11 @@ async function handleBridge(req, res, rawUrl) {
     return true;
   }
   if (route === '/api/bridge/mcp-hello' && req.method === 'POST') {
+    const body = await readJsonBody(req).catch(() => ({}));
     bridge.mcpSeen = Date.now();
+    const client = String((body && body.client) || '').slice(0, 80);
+    if (client) bridge.mcpClients.set(client, Date.now());
+    else bridge.mcpSeenAnon = Date.now();
     sendJson(res, 200, { ok: true });
     return true;
   }
@@ -465,7 +505,9 @@ async function handleBridge(req, res, rawUrl) {
     const p = bridge.plan;
     sendJson(res, 200, {
       pageConnected: Date.now() - bridge.lastPoll < 8000,
-      claudeConnected: Date.now() - bridge.mcpSeen < 45000,
+      claudeConnected: appIsLive('claude'),
+      aiAppConnected: Date.now() - bridge.mcpSeen < 45000,
+      aiApps: [...bridge.mcpClients].filter(([, t]) => Date.now() - t < 45000).map(([n]) => n),
       hasPlan: !!(p && p.png),
       plan: p ? { name: p.name, width: p.width, height: p.height, mmPerPx: p.mmPerPx } : null
     });
@@ -501,7 +543,7 @@ async function handleBridge(req, res, rawUrl) {
   }
   if (route === '/api/bridge/command' && req.method === 'POST') {
     const body = await readJsonBody(req);
-    if (!['applyRooms', 'getState', 'clear', 'loadFile'].includes(body.type)) {
+    if (!['applyRooms', 'getState', 'clear', 'loadFile', 'export'].includes(body.type)) {
       sendJson(res, 400, { error: 'Unknown command type.' });
       return true;
     }
@@ -544,6 +586,197 @@ async function handleBridge(req, res, rawUrl) {
 }
 
 
+
+// ---------- Live connector: AI apps (Claude, ChatGPT, Cursor, VS Code ...) reach the RCP page through ----------
+// https://<site>/mcp/<link-id>. The page and the AI app never talk directly, so commands and results go through
+// a small store: Upstash Redis when configured (needed on Vercel, where requests land on different instances),
+// otherwise memory (local PC / single Docker server).
+const MCP_TOOLS = require('./mcp-tools.js');
+const KV_URL = String(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const KV_TOKEN = String(process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '');
+const LIVE_STORE = KV_URL && KV_TOKEN ? 'redis' : 'memory';
+const memStore = new Map();
+function memAlive(k) {
+  const e = memStore.get(k);
+  if (!e) return null;
+  if (e.exp && e.exp < Date.now()) { memStore.delete(k); return null; }
+  return e;
+}
+async function store(cmds) {
+  if (LIVE_STORE === 'redis') {
+    const r = await fetch(KV_URL + '/pipeline', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + KV_TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify(cmds)
+    });
+    if (!r.ok) throw new Error('Live connector storage error ' + r.status);
+    return (await r.json()).map((x) => (x && !x.error ? x.result : null));
+  }
+  return cmds.map(([op, k, ...a]) => {
+    const e = memAlive(k);
+    if (op === 'SET') { memStore.set(k, { v: a[0], exp: a[1] === 'EX' ? Date.now() + Number(a[2]) * 1000 : 0 }); return 'OK'; }
+    if (op === 'GET') return e && !Array.isArray(e.v) ? e.v : null;
+    if (op === 'EXISTS') return e ? 1 : 0;
+    if (op === 'DEL') { memStore.delete(k); return 1; }
+    if (op === 'RPUSH') { const l = e && Array.isArray(e.v) ? e : { v: [], exp: 0 }; l.v.push(a[0]); memStore.set(k, l); return l.v.length; }
+    if (op === 'LPOP') return e && Array.isArray(e.v) && e.v.length ? e.v.shift() : null;
+    if (op === 'EXPIRE') { if (e) e.exp = Date.now() + Number(a[0]) * 1000; return e ? 1 : 0; }
+    return null;
+  });
+}
+setInterval(() => { for (const k of memStore.keys()) memAlive(k); }, 60e3).unref();
+
+// Link ids are random; with a session secret they are also signed so only ids issued by this site work
+const LINK_SECRET = SESSION_SECRET.length >= 32 ? SESSION_SECRET : '';
+function newLinkId() {
+  const r = crypto.randomBytes(18).toString('base64url');
+  return LINK_SECRET ? `${r}.${crypto.createHmac('sha256', LINK_SECRET).update('mcp:' + r).digest('base64url').slice(0, 16)}` : r;
+}
+function validLinkId(id) {
+  const m = /^([A-Za-z0-9_-]{22,64})(?:\.([A-Za-z0-9_-]{16}))?$/.exec(String(id || ''));
+  if (!m) return false;
+  if (!LINK_SECRET) return true;
+  if (!m[2]) return false;
+  const good = crypto.createHmac('sha256', LINK_SECRET).update('mcp:' + m[1]).digest('base64url').slice(0, 16);
+  return crypto.timingSafeEqual(Buffer.from(m[2]), Buffer.from(good));
+}
+const lk = (id, part) => `rcp:${crypto.createHash('sha256').update(String(id)).digest('hex').slice(0, 32)}:${part}`;
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+function siteOrigin(req) {
+  if (PUBLIC_ORIGIN) return PUBLIC_ORIGIN;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  return `${HOSTED ? 'https' : 'http'}://${host}`;
+}
+
+async function liveCommand(id, type, payload, req, waitMs = 45000) {
+  let [page] = await store([['GET', lk(id, 'page')]]);
+  for (let i = 0; !page && i < 8; i++) { await sleepMs(1000); [page] = await store([['GET', lk(id, 'page')]]); }
+  if (!page) throw new Error(`Crediff RCP is not open. Open ${siteOrigin(req)} in your browser, load the plan, and ask again.`);
+  const cmdId = crypto.randomBytes(8).toString('hex');
+  await store([['RPUSH', lk(id, 'cmd'), JSON.stringify({ id: cmdId, type, payload })], ['EXPIRE', lk(id, 'cmd'), 300]]);
+  const t0 = Date.now();
+  let wait = 300;
+  while (Date.now() - t0 < waitMs) {
+    await sleepMs(wait);
+    wait = Math.min(900, wait + 150);
+    const [res] = await store([['GET', lk(id, 'res:' + cmdId)]]);
+    if (res) {
+      store([['DEL', lk(id, 'res:' + cmdId)]]).catch(() => {});
+      const r = JSON.parse(res);
+      if (r && r.error) throw new Error(r.error);
+      return r;
+    }
+  }
+  throw new Error('Crediff RCP did not answer in time. Keep the Crediff RCP tab open (it can be in the background) and ask again.');
+}
+
+async function liveTool(id, name, args, req) {
+  if (name === 'rcp_get_plan') {
+    const [raw] = await store([['GET', lk(id, 'plan')]]);
+    if (!raw) {
+      const [page] = await store([['GET', lk(id, 'page')]]);
+      throw new Error(page
+        ? 'No plan is loaded in Crediff RCP yet. Ask the user to click "Upload PDF / Image" there.'
+        : `Crediff RCP is not open. Open ${siteOrigin(req)} in your browser, load the plan, and ask again.`);
+    }
+    const p = JSON.parse(raw);
+    return { content: [{ type: 'text', text: MCP_TOOLS.planText(p) }, MCP_TOOLS.imageContent(p.png)] };
+  }
+  if (name === 'rcp_place_rooms') {
+    const r = await liveCommand(id, 'applyRooms', MCP_TOOLS.placeArgs(args), req);
+    return MCP_TOOLS.withPreview(MCP_TOOLS.summaryText(r), r);
+  }
+  if (name === 'rcp_get_status') {
+    const r = await liveCommand(id, 'getState', {}, req);
+    return MCP_TOOLS.withPreview(MCP_TOOLS.summaryText(r), r);
+  }
+  if (name === 'rcp_export') {
+    const format = String(args.format || '').toLowerCase() === 'png' ? 'png' : 'pdf';
+    const r = await liveCommand(id, 'download', { format }, req);
+    return { content: [{ type: 'text', text: `The RCP ${format.toUpperCase()} (${r.totalFittings} fittings) was downloaded in the user's browser as ${r.name}.` }] };
+  }
+  if (name === 'rcp_clear') {
+    await liveCommand(id, 'clear', {}, req);
+    return { content: [{ type: 'text', text: 'Cleared all rooms and fittings.' }] };
+  }
+  throw new Error('Unknown tool: ' + name);
+}
+
+function prettyClient(name) {
+  const n = String(name || '');
+  if (/claude/i.test(n)) return 'Claude';
+  if (/openai|chatgpt/i.test(n)) return 'ChatGPT';
+  if (/cursor/i.test(n)) return 'Cursor';
+  if (/visual studio code|vscode/i.test(n)) return 'VS Code';
+  if (/windsurf|codeium/i.test(n)) return 'Windsurf';
+  return n ? n.slice(0, 40) : 'Your AI app';
+}
+
+async function handleLiveMcp(req, res, id) {
+  if (!validLinkId(id)) { sendJson(res, 404, { error: 'This Crediff RCP connector link is not valid. Copy it again from AI Detect > External AI Apps.' }); return; }
+  if (req.method === 'GET') { res.writeHead(405, { Allow: 'POST, DELETE' }); res.end(); return; }
+  if (req.method === 'DELETE') { res.writeHead(200); res.end(); return; }
+  if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }); res.end(); return; }
+  let body;
+  try { body = await readJsonBody(req); } catch { sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); return; }
+  const msgs = Array.isArray(body) ? body : [body];
+  const out = [];
+  let client = '';
+  for (const m of msgs) {
+    const r = await MCP_TOOLS.dispatch(m, 'live', (name, args) => liveTool(id, name, args, req), (params) => {
+      client = String((params.clientInfo && params.clientInfo.name) || 'AI app').slice(0, 80);
+    });
+    if (r) out.push(r);
+  }
+  // Tell the page an AI app is active (it then answers within about a second) and which app it is
+  try {
+    if (client) await store([['SET', lk(id, 'client'), client, 'EX', 30 * 86400]]);
+    else [client] = await store([['GET', lk(id, 'client')]]);
+    await store([['SET', lk(id, 'seen'), JSON.stringify({ t: Date.now(), client: prettyClient(client) }), 'EX', 600]]);
+  } catch { /* status only */ }
+  if (!out.length) { res.writeHead(202); res.end(); return; }
+  sendJson(res, 200, Array.isArray(body) ? out : out[0]);
+}
+
+// Page side of the live connector
+async function handleLive(req, res, rawUrl) {
+  const u = new URL(req.url || rawUrl, 'http://x');
+  const route = rawUrl.split('?')[0];
+  if (route === '/api/live/link' && req.method === 'POST') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const id = validLinkId(body.id) ? body.id : newLinkId();
+    sendJson(res, 200, { id, url: `${siteOrigin(req)}/mcp/${id}`, store: LIVE_STORE, vercel: IS_VERCEL });
+    return true;
+  }
+  const id = String(req.headers['x-rcp-link'] || u.searchParams.get('id') || '');
+  if (!route.startsWith('/api/live/')) return false;
+  if (!validLinkId(id)) { sendJson(res, 400, { error: 'invalid link id' }); return true; }
+  if (route === '/api/live/plan' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    await store([['SET', lk(id, 'plan'), JSON.stringify(body), 'EX', 86400]]);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+  if (route === '/api/live/poll' && req.method === 'GET') {
+    const touch = u.searchParams.get('touch') === '1';
+    const cmds = [['LPOP', lk(id, 'cmd')], ['GET', lk(id, 'seen')]];
+    if (touch) cmds.push(['SET', lk(id, 'page'), String(Date.now()), 'EX', 60], ['EXISTS', lk(id, 'plan')]);
+    const r = await store(cmds);
+    let seen = null;
+    try { seen = r[1] ? JSON.parse(r[1]) : null; } catch { /* ignore */ }
+    sendJson(res, 200, { command: r[0] ? JSON.parse(r[0]) : null, app: seen, hasPlan: touch ? !!r[3] : undefined });
+    return true;
+  }
+  if (route === '/api/live/result' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    await store([['SET', lk(id, 'res:' + String(body.id || '')), JSON.stringify(body.result || {}), 'EX', 300]]);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+  sendJson(res, 404, { error: 'Not found' });
+  return true;
+}
+
 // ---------- Local-only security guard ----------
 // The server listens on 127.0.0.1 only. These checks also stop other websites you visit from talking to it
 // (cross-site requests and DNS rebinding): the Host and Origin must be this app, and writes must be JSON.
@@ -573,7 +806,7 @@ const STATIC_READERS = Object.freeze({
   'vendor/pdf.worker.min.js': () => fs.promises.readFile(path.join(__dirname, 'vendor', 'pdf.worker.min.js'))
 });
 const PUBLIC_STATIC = /^(login\.html|styles\.css|js\/login\.js)$/;
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://generativelanguage.googleapis.com https://api.openai.com https://api.anthropic.com https://openrouter.ai; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 function guardRequest(req, res, rawUrl) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -596,7 +829,7 @@ function guardRequest(req, res, rawUrl) {
   const isApiOrMutation = rawPath.startsWith('/api/') || (req.method !== 'GET' && req.method !== 'HEAD');
   const site = req.headers['sec-fetch-site'];
   if (isApiOrMutation && site && !['same-origin', 'none'].includes(site)) return deny('Blocked: cross-site request.');
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !(req.method === 'DELETE' && rawPath.startsWith('/mcp/'))) {
     if (!/^application\/json/i.test(String(req.headers['content-type'] || ''))) return deny('Blocked: JSON body required.');
   }
   return true;
@@ -739,10 +972,17 @@ async function requestHandler(req, res) {
   }
   if (!guardRequest(req, res, rawUrl)) return;
 
+  // ----- live connector for AI apps: https://<site>/mcp/<link-id> (the link id is the credential) -----
+  const mcpMatch = /^\/mcp\/([^/?#]+)\/?$/.exec(rawUrl.split('?')[0]);
+  if (mcpMatch) {
+    try { await handleLiveMcp(req, res, mcpMatch[1]); } catch (err) { sendJson(res, 500, { error: err.message || 'Connector error' }); }
+    return;
+  }
+
   // ----- hosted mode: login, sessions, no local-machine features -----
   let sessionUser = null;
   if (HOSTED) {
-    if (/^\/api\/(bridge|claude|desktop-apps|shutdown)/.test(rawUrl)) {
+    if (/^\/api\/(bridge|claude|desktop-apps|shutdown|mcp)/.test(rawUrl)) {
       sendJson(res, 404, { error: 'Not available on the hosted version.' });
       return;
     }
@@ -794,10 +1034,21 @@ async function requestHandler(req, res) {
     sendJson(res, 200, {
       mode: HOSTED ? 'hosted' : 'local',
       auth: AUTH_ENABLED,
+      liveStore: LIVE_STORE,
+      vercel: IS_VERCEL,
       user: sessionUser,
       providers: HOSTED ? Object.fromEntries([['gemini', !!SERVER_KEYS['generativelanguage.googleapis.com']], ['openai', !!SERVER_KEYS['api.openai.com']], ['claude', !!SERVER_KEYS['api.anthropic.com']], ['openrouter', !!SERVER_KEYS['openrouter.ai']]]) : null
     });
     return;
+  }
+
+  if (rawUrl.startsWith('/api/live/')) {
+    try {
+      if (await handleLive(req, res, rawUrl)) return;
+    } catch (err) {
+      sendJson(res, 500, { error: err.message || 'Live connector error' });
+      return;
+    }
   }
 
   if (rawUrl.startsWith('/api/bridge/')) {
@@ -843,6 +1094,25 @@ async function requestHandler(req, res) {
     } catch (err) {
       sendJson(res, 400, { error: err.message || 'Could not open desktop app.' });
     }
+    return;
+  }
+
+  if (rawUrl === '/api/mcp/connect' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const id = String(body.id || '');
+      if (!['claude', 'cursor', 'windsurf', 'antigravity', 'vscode'].includes(id)) throw new Error('This app cannot use the Crediff connector.');
+      const out = configureMcpClient(id);
+      if (!out.ok) throw new Error('Could not write the app settings. Use "Copy the connector settings" and add them by hand.');
+      sendJson(res, 200, { ok: true, file: out.file });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message || 'Could not connect the app.' });
+    }
+    return;
+  }
+
+  if (rawUrl === '/api/mcp/config' && req.method === 'GET') {
+    sendJson(res, 200, { config: { mcpServers: { 'crediff-rcp': mcpEntry(false) } } });
     return;
   }
 

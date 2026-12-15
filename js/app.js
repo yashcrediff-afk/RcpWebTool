@@ -305,7 +305,7 @@
   }
 
   // If zoomed deeply onto one plan on a multi-plan sheet, detect ONLY the visible viewport slice at sharp native res
-  async function runAiDetectSmart(cfg) {
+  async function runAiDetectSmart(cfg, runOpts = {}) {
     const W = state.baseCanvas.width || 1;
     const H = state.baseCanvas.height || 1;
     const pc = $('planCanvas');
@@ -334,7 +334,9 @@
           .filter((t) => t.x >= 0 && t.x <= 1 && t.y >= 0 && t.y <= 1);
         const res = await AI.detectFloorPlan(cfg, subCanvas, state.ruleSet.roomTypes, {
           specMode: state.specMode,
-          pdfTextHints: croppedHints
+          pdfTextHints: croppedHints,
+          signal: runOpts.signal,
+          onProgress: runOpts.onProgress
         });
         const mapped = AI.unmapResultFromCrop(res, visibleCrop);
         return { res: mapped, mergeRegion: visibleCrop };
@@ -342,7 +344,9 @@
     }
     const res = await AI.detectFloorPlan(cfg, state.baseCanvas, state.ruleSet.roomTypes, {
       specMode: state.specMode,
-      pdfTextHints: state.pdfTextHints
+      pdfTextHints: state.pdfTextHints,
+      signal: runOpts.signal,
+      onProgress: runOpts.onProgress
     });
     return { res, mergeRegion: null };
   }
@@ -353,25 +357,25 @@
   };
   const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 
-  // Order: the AI used last time, then any provider with a saved key (or set up on the server),
+  // Order: the AI used last time, then any provider with a saved key (or a team key set up on the server),
   // then a local Ollama / LM Studio that is running and has a vision model. No questions asked.
   async function availableAis() {
     const P = AI.PROVIDERS;
+    const hosted = AI.isHosted();
     const order = [lsGet('rcp_ai_provider'), 'gemini', 'openai', 'claude', 'openrouter', 'ollama', 'lmstudio'].filter(
-      (p, i, a) => p && P[p] && a.indexOf(p) === i
+      (p, i, a) => p && P[p] && a.indexOf(p) === i && !(hosted && P[p].localOnly)
     );
     const out = [];
     for (const prov of order) {
+      const managed = hosted && !!(state.hostedProviders && state.hostedProviders[prov]);
       const cfg = {
         provider: prov,
         endpoint: lsGet(`rcp_ai_${prov}_endpoint`) || P[prov].defaultEndpoint,
         model: lsGet(`rcp_ai_${prov}_model`) || P[prov].defaultModel,
-        apiKey: AI.isHosted() ? 'server-managed' : lsGet(`rcp_ai_${prov}_key`)
+        apiKey: managed ? 'server-managed' : lsGet(`rcp_ai_${prov}_key`),
+        modelPinned: lsGet(`rcp_ai_${prov}_pinned`) === '1',
+        onModelChange: (m) => { try { localStorage.setItem(`rcp_ai_${prov}_model`, m); } catch { /* ignore */ } }
       };
-      if (AI.isHosted()) {
-        if (state.hostedProviders && state.hostedProviders[prov]) out.push(cfg);
-        continue;
-      }
       if (P[prov].needsKey) {
         if (cfg.apiKey) out.push(cfg);
         continue;
@@ -708,12 +712,21 @@
   }
 
   // ---------- MCP bridge: Claude (via mcp-server.js) can read this plan and place rooms/RCP without copy-paste ----------
-  function startMcpBridge() {
+  // mode 'local': PC connector (mcp-server.js) through this PC's RCP server, long-poll.
+  // mode 'live': live website connector (https://<site>/mcp/<link>) through the site's relay, polled from a worker
+  // so it keeps answering while this tab is in the background.
+  function startMcpBridge(mode = 'local') {
     if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+    const live = mode === 'live';
     const clientId = 'tab_' + Math.random().toString(36).slice(2, 10);
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const api = live ? { plan: '/api/live/plan', result: '/api/live/result' } : { plan: '/api/bridge/plan', result: '/api/bridge/result' };
     const post = (url, body) =>
-      fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(live ? { 'X-RCP-Link': lsGet('rcp_live_link') } : {}) },
+        body: JSON.stringify(body)
+      });
     let lastSig = '';
     let bridgeCropBox = null;
 
@@ -732,7 +745,8 @@
       if (sig === lastSig) return;
       lastSig = sig;
       try {
-        const prep = AI.prepareCanvasForAi(state.baseCanvas, 1800, true, true);
+        // Live: smaller image so it fits the relay store; PC: full detail
+        const prep = live ? AI.prepareCanvasForAi(state.baseCanvas, 1600, true, true, 700 * 1024) : AI.prepareCanvasForAi(state.baseCanvas, 1800, true, true);
         bridgeCropBox = prep.cropBox || null;
         const cb = bridgeCropBox || { x0: 0, y0: 0, w: 1, h: 1 };
         const croppedHints = (state.pdfTextHints || [])
@@ -742,10 +756,8 @@
             y: Number(((t.y - cb.y0) / (cb.h || 1)).toFixed(3))
           }))
           .filter((t) => t.x >= 0 && t.x <= 1 && t.y >= 0 && t.y <= 1);
-        const cw = Math.round(W * cb.w), ch = Math.round(H * cb.h);
-        const k = Math.min(1, 1800 / Math.max(cw, ch, 1));
-        AI.setLastImageSize(Math.round(cw * k), Math.round(ch * k));
-        await post('/api/bridge/plan', {
+        AI.setLastImageSize(prep.width, prep.height);
+        const r = await post(api.plan, {
           clientId,
           name: state.fileName || 'plan',
           width: W,
@@ -757,6 +769,7 @@
           pdfTextHints: croppedHints.slice(0, 120),
           png: prep.dataUrl
         });
+        if (!r.ok) lastSig = '';
       } catch {
         lastSig = '';
       }
@@ -803,14 +816,14 @@
           const cb = bridgeCropBox || { x0: 0, y0: 0, w: 1, h: 1 };
           const sx = Math.round(cb.x0 * full.width), sy = Math.round(cb.y0 * full.height);
           const sw = Math.max(1, Math.round(cb.w * full.width)), sh = Math.max(1, Math.round(cb.h * full.height));
-          const maxOut = 1400;
+          const maxOut = live ? 1200 : 1400;
           const sc = Math.min(2, maxOut / Math.max(sw, sh));
           const pv = document.createElement('canvas');
           pv.width = Math.max(1, Math.round(sw * sc));
           pv.height = Math.max(1, Math.round(sh * sc));
           pv.getContext('2d').drawImage(full, sx, sy, sw, sh, 0, 0, pv.width, pv.height);
-          out.previewPng = pv.toDataURL('image/png');
-          out.previewMime = 'image/png';
+          out.previewPng = live ? pv.toDataURL('image/jpeg', 0.82) : pv.toDataURL('image/png');
+          out.previewMime = live ? 'image/jpeg' : 'image/png';
         } catch { /* canvas not available */ }
       }
       return out;
@@ -831,9 +844,10 @@
           pushUndo();
           applyAiFloorPlanResult(parsed);
           await runGenerate();
-          setStatus(`Claude placed ${state.fixtures.length} fittings across ${state.rooms.length} room(s).`);
+          if ($('aiModal').classList.contains('open') && !aiUiBusy()) closeModal('aiModal');
+          setStatus(`Your AI app placed ${state.fixtures.length} fittings across ${state.rooms.length} room(s).`);
           result = summarize(true);
-        } else if (cmd.type === 'loadFile') {
+        } else if (cmd.type === 'loadFile' && !live) {
           const { name, mime, data } = cmd.payload || {};
           if (!name || !data) throw new Error('No file data received.');
           const bin = atob(data);
@@ -847,6 +861,41 @@
           result = { ok: true, name: state.fileName, width: state.baseCanvas.width, height: state.baseCanvas.height, pages: state.pageCount || 1 };
         } else if (cmd.type === 'getState') {
           result = summarize(true);
+        } else if (cmd.type === 'download') {
+          if (!state.fixtures.length) throw new Error('Nothing is placed yet. Place the RCP first (rcp_place_rooms).');
+          const format = (cmd.payload && cmd.payload.format) === 'png' ? 'png' : 'pdf';
+          $(format === 'png' ? 'btnExportPng' : 'btnExportPdf').click();
+          result = { format, name: `${state.fileName || 'plan'}-rcp.${format}`, totalFittings: state.fixtures.length };
+        } else if (cmd.type === 'export') {
+          if (!state.fixtures.length) throw new Error('Nothing is placed yet. Place the RCP first (rcp_place_rooms).');
+          const format = (cmd.payload && cmd.payload.format) === 'png' ? 'png' : 'pdf';
+          const opts = {
+            sourcePdfBytes: state.sourcePdfBytes,
+            pageIndex: state.pageIndex,
+            baseCanvas: state.baseCanvas,
+            rooms: roomsInMm(),
+            beds: bedsInMm(),
+            fixtures: state.fixtures,
+            roomResults: state.roomResults,
+            specMode: state.specMode,
+            ceilingMm: state.ceilingMm,
+            mmPerPx: state.mmPerPx,
+            showRooms: $('chkShowRooms').checked,
+            showBeds: $('chkShowBeds').checked,
+            showCoverage: $('chkShowCoverage').checked,
+            showLegend: $('chkShowLegend').checked,
+            fileName: state.fileName + '-rcp'
+          };
+          let base64;
+          if (format === 'png') {
+            base64 = String(await Export.exportPng({ ...opts, returnDataUrl: true })).split(',')[1];
+          } else {
+            const bytes = await Export.exportPdf({ ...opts, returnBytes: true });
+            let bin = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+            base64 = btoa(bin);
+          }
+          result = { format, name: `${state.fileName || 'plan'}-rcp.${format}`, base64, totalFittings: state.fixtures.length };
         } else if (cmd.type === 'clear') {
           pushUndo();
           state.rooms = [];
@@ -863,10 +912,14 @@
       } catch (err) {
         result = { error: err.message || String(err) };
       }
-      await post('/api/bridge/result', { id: cmd.id, result }).catch(() => {});
+      await post(api.result, { id: cmd.id, result }).catch(() => {});
     }
 
     setInterval(pushPlan, 2000);
+    if (live) {
+      startLivePolling({ handle, onPlanMissing: () => { lastSig = ''; pushPlan(); } });
+      return;
+    }
     (async function loop() {
       for (;;) {
         try {
@@ -879,6 +932,79 @@
         }
       }
     })();
+  }
+
+  // Polls the live relay. A worker keeps polling at full speed when this tab is in the background
+  // (browsers slow down timers in hidden tabs); 1 s while an AI app is active, otherwise every 6 s.
+  function startLivePolling({ handle, onPlanMissing }) {
+    const origin = location.origin;
+    const workerSrc = `
+      let id = '', fast = false, n = 0, wake = null;
+      onmessage = (e) => { if (e.data && e.data.id) { id = e.data.id; n = 0; if (wake) wake(); } };
+      (async function loop() {
+        for (;;) {
+          if (id) {
+            try {
+              const touch = n++ % 4 === 0;
+              const r = await fetch(${JSON.stringify(origin)} + '/api/live/poll?id=' + encodeURIComponent(id) + (touch ? '&touch=1' : ''), { cache: 'no-store', credentials: 'same-origin' });
+              if (r.ok) {
+                const j = await r.json();
+                fast = !!(j.app && Date.now() - j.app.t < 180000) || !!j.command;
+                postMessage(j);
+              }
+            } catch (e) { /* offline: retry */ }
+          }
+          await new Promise((res) => { wake = res; setTimeout(res, !id ? 300 : fast ? 1000 : 6000); });
+          wake = null;
+        }
+      })();`;
+    let busy = Promise.resolve();
+    const onPoll = (j) => {
+      if (j.app) state.liveApp = j.app;
+      if (j.hasPlan === false && state.hasPlan) onPlanMissing();
+      if (j.command) busy = busy.then(() => handle(j.command)).catch(() => {});
+    };
+    let worker = null;
+    try {
+      worker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })));
+      worker.onmessage = (e) => onPoll(e.data || {});
+      worker.postMessage({ id: lsGet('rcp_live_link') });
+      liveBridgeState.setId = (id) => worker.postMessage({ id });
+    } catch {
+      // No worker: poll from the page (slower when the tab is hidden)
+      let n = 0;
+      (async function loop() {
+        for (;;) {
+          const id = lsGet('rcp_live_link');
+          let fast = false;
+          if (id) {
+            try {
+              const touch = n++ % 4 === 0;
+              const r = await fetch(`/api/live/poll?id=${encodeURIComponent(id)}${touch ? '&touch=1' : ''}`, { cache: 'no-store' });
+              const j = await r.json();
+              fast = !!(j.app && Date.now() - j.app.t < 180000) || !!j.command;
+              onPoll(j);
+            } catch { /* retry */ }
+          }
+          await new Promise((res) => setTimeout(res, fast ? 1000 : 6000));
+        }
+      })();
+      liveBridgeState.setId = () => {};
+    }
+  }
+
+  // True while Built-in AI is analysing in the AI window (do not close it then)
+  function aiUiBusy() { const b = document.getElementById('btnRunAi'); return !!(b && b.classList.contains('stop')); }
+
+  const liveBridgeState = { started: false, setId: null };
+  function startLiveBridge() {
+    if (!AI.isHosted() || !lsGet('rcp_live_link')) return;
+    if (liveBridgeState.started) {
+      if (liveBridgeState.setId) liveBridgeState.setId(lsGet('rcp_live_link'));
+      return;
+    }
+    liveBridgeState.started = true;
+    startMcpBridge('live');
   }
 
   // Decides local vs hosted behaviour once at start-up
@@ -894,35 +1020,14 @@
     if (me.mode === 'hosted') {
       AI.setHosted(true, me.providers || {});
       state.hostedProviders = me.providers || {};
-      const managedProviders = Object.entries(state.hostedProviders)
-        .filter(([, available]) => available)
-        .map(([provider]) => (AI.PROVIDERS[provider] || {}).label || provider);
-      const hostedNotice = $('hostedAiSetupNotice');
-      if (hostedNotice) {
-        hostedNotice.textContent = managedProviders.length > 0
-          ? `Automatic placement is ready with ${managedProviders.join(', ')}. Choose a provider and run; no plan or AI reply copy/paste is needed.`
-          : 'One-time setup: choose an AI provider and enter its API key below. After that, the plan is sent directly for automatic room detection and RCP placement. The key is saved in this browser and sent only to the selected provider. A ChatGPT subscription does not include OpenAI API access.';
-        hostedNotice.style.display = 'block';
-        hostedNotice.style.borderColor = managedProviders.length > 0 ? 'rgba(16, 185, 129, 0.55)' : 'rgba(245, 158, 11, 0.55)';
-        hostedNotice.style.color = managedProviders.length > 0 ? '#6ee7b7' : '#fcd34d';
-      }
-      if ($('aiTabs')) $('aiTabs').style.display = 'none';
-      if ($('aiProviderSettings')) $('aiProviderSettings').style.gridTemplateColumns = '1fr';
-      for (const id of ['desktopAppsCard', 'claudeExtCard']) {
-        const el = $(id);
-        if (el) el.style.display = 'none';
-      }
-      if ($('btnRunAi')) $('btnRunAi').textContent = 'Analyze Plan & Place RCP';
-      const sel = $('aiProvider');
-      if (sel) {
-        for (const o of Array.from(sel.options)) {
-          if (o.value === 'ollama' || o.value === 'lmstudio') o.remove();
-        }
-        if (!Array.from(sel.options).some((o) => o.value === sel.value) && sel.options.length > 0) {
-          const pref = Array.from(sel.options).find((o) => o.value === 'gemini') || sel.options[0];
-          sel.value = pref.value;
-          try { localStorage.setItem('rcp_ai_provider', sel.value); } catch { /* ignore */ }
-        }
+      // Live website: no local-PC apps, so External AI Apps shows the copy & paste route only
+      if ($('extLocalBlock')) $('extLocalBlock').hidden = true;
+      if ($('extLiveBlock')) $('extLiveBlock').hidden = false;
+      startLiveBridge(); // only runs once the user has made a connector link
+      const saved = lsGet('rcp_ai_provider');
+      if (!saved || (AI.PROVIDERS[saved] && AI.PROVIDERS[saved].localOnly)) {
+        const team = Object.keys(state.hostedProviders).find((p) => state.hostedProviders[p]);
+        try { localStorage.setItem('rcp_ai_provider', team || 'gemini'); } catch { /* ignore */ }
       }
       if (me.user && $('lblUser')) {
         $('lblUser').textContent = me.user;
@@ -936,7 +1041,6 @@
       return;
     }
 
-    if ($('tabAiDesktop')) $('tabAiDesktop').textContent = 'Desktop AI Apps';
     startMcpBridge();
     // An old server process keeps old code. A server started by Start-RcpWebTool.bat restarts itself;
     // otherwise show one clear instruction, and hide it as soon as the new server answers.
@@ -1822,44 +1926,88 @@
       }
     });
 
-    // AI Connector helpers (per-provider profiles just like CrediffCommands.AI)
+    // =====================================================================================
+    // AI Detect & Place: one screen to connect an AI service once, then analyze in one click.
+    // Per-provider profiles in localStorage: rcp_ai_<p>_key / _model / _endpoint / _ok / _pinned
+    // =====================================================================================
+    const PROVIDER_LOOK = {
+      gemini: { letter: 'G', color: 'linear-gradient(135deg,#4285f4,#34a853)' },
+      openai: { letter: 'O', color: '#10a37f' },
+      claude: { letter: 'C', color: '#d97757' },
+      openrouter: { letter: 'R', color: '#6366f1' },
+      ollama: { letter: 'L', color: '#475569' },
+      lmstudio: { letter: 'S', color: '#7c3aed' }
+    };
+    const lsSet = (k, v) => { try { if (v === null || v === undefined || v === '') localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* ignore */ } };
+    const serverManaged = (prov) => AI.isHosted() && !!(state.hostedProviders && state.hostedProviders[prov]);
+    const visibleProviders = () => Object.keys(AI.PROVIDERS).filter((p) => !(AI.isHosted() && AI.PROVIDERS[p].localOnly));
+
     function loadAiConfig(provider) {
-      const defProv = AI.isHosted() ? 'gemini' : 'ollama';
+      const defProv = 'gemini';
       let prov = provider || lsGet('rcp_ai_provider') || defProv;
-      if (AI.isHosted() && (prov === 'ollama' || prov === 'lmstudio')) prov = 'gemini';
-      const meta = AI.PROVIDERS[prov] || AI.PROVIDERS[defProv];
+      if (!AI.PROVIDERS[prov] || (AI.isHosted() && AI.PROVIDERS[prov].localOnly)) prov = defProv;
+      const meta = AI.PROVIDERS[prov];
       return {
         provider: prov,
         endpoint: lsGet(`rcp_ai_${prov}_endpoint`) || meta.defaultEndpoint,
         model: lsGet(`rcp_ai_${prov}_model`) || meta.defaultModel,
-        apiKey: lsGet(`rcp_ai_${prov}_key`) || ''
+        apiKey: serverManaged(prov) ? 'server-managed' : lsGet(`rcp_ai_${prov}_key`),
+        modelPinned: lsGet(`rcp_ai_${prov}_pinned`) === '1',
+        verified: serverManaged(prov) || lsGet(`rcp_ai_${prov}_ok`) === '1',
+        onModelChange: (m) => lsSet(`rcp_ai_${prov}_model`, m)
       };
     }
 
-    function saveAiConfig(cfg) {
-      try {
-        localStorage.setItem('rcp_ai_provider', cfg.provider);
-        localStorage.setItem(`rcp_ai_${cfg.provider}_endpoint`, cfg.endpoint || '');
-        localStorage.setItem(`rcp_ai_${cfg.provider}_model`, cfg.model || '');
-        if (cfg.apiKey) localStorage.setItem(`rcp_ai_${cfg.provider}_key`, cfg.apiKey);
-      } catch { /* ignore */ }
+    function saveAiConfig(cfg, { verified } = {}) {
+      lsSet('rcp_ai_provider', cfg.provider);
+      if (AI.PROVIDERS[cfg.provider].hasEndpoint) lsSet(`rcp_ai_${cfg.provider}_endpoint`, cfg.endpoint);
+      if (cfg.model) lsSet(`rcp_ai_${cfg.provider}_model`, cfg.model);
+      if (cfg.apiKey && cfg.apiKey !== 'server-managed') lsSet(`rcp_ai_${cfg.provider}_key`, cfg.apiKey);
+      if (verified !== undefined) lsSet(`rcp_ai_${cfg.provider}_ok`, verified ? '1' : null);
     }
 
-    const RECOMMENDED_MODELS = {
-      ollama: ['gemma4:12b', 'qwen3.5:4b', 'llama3.2-vision', 'qwen2.5vl'],
-      lmstudio: ['local-model'],
-      openai: ['gpt-4.1-mini', 'gpt-4.1', 'gpt-4o-mini', 'gpt-4o'],
-      claude: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
-      gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
-      openrouter: ['openai/gpt-4.1-mini', 'google/gemini-2.5-flash', 'anthropic/claude-sonnet-4']
-    };
+    const aiUi = { provider: 'gemini', models: {}, verifying: null, run: null, verifySeq: 0 };
+
+    function setKeyStatus(kind, html) {
+      const el = $('aiKeyStatus');
+      el.className = 'key-status' + (kind ? ' ' + kind : '');
+      el.innerHTML = kind === 'busy' ? `<span class="spinner"></span><span>${html}</span>` : html || '';
+      const field = document.querySelector('.key-field');
+      if (field) {
+        field.classList.toggle('ok', kind === 'ok');
+        field.classList.toggle('bad', kind === 'err');
+      }
+    }
+    const esc = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+    function renderProviderGrid() {
+      const grid = $('aiProviderGrid');
+      grid.innerHTML = '';
+      for (const prov of visibleProviders()) {
+        const meta = AI.PROVIDERS[prov];
+        const look = PROVIDER_LOOK[prov] || { letter: prov[0].toUpperCase(), color: '#334155' };
+        const ready = serverManaged(prov) || lsGet(`rcp_ai_${prov}_ok`) === '1';
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'provider-card' + (prov === aiUi.provider ? ' selected' : '');
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-checked', prov === aiUi.provider ? 'true' : 'false');
+        b.dataset.provider = prov;
+        b.innerHTML =
+          `<span class="pc-top"><span class="pc-logo" style="background:${look.color}">${look.letter}</span><span class="pc-name">${esc(meta.short)}</span></span>` +
+          (ready ? `<span class="pc-badge ready">${serverManaged(prov) ? 'Team key' : 'Connected'}</span>` : meta.localOnly ? '<span class="pc-badge">This PC</span>' : '');
+        b.addEventListener('click', () => selectProvider(prov, { userClick: true }));
+        grid.appendChild(b);
+      }
+    }
 
     function populateModelSelect(models, preferred) {
       const sel = $('aiModelSelect');
       const customInp = $('aiModelCustom');
       const unique = [...new Set((models || []).filter(Boolean))];
+      if (preferred && !unique.includes(preferred)) unique.unshift(preferred);
       sel.innerHTML = '';
-      for (const m of unique) {
+      for (const m of unique.slice(0, 120)) {
         const opt = document.createElement('option');
         opt.value = m;
         opt.textContent = m;
@@ -1867,362 +2015,574 @@
       }
       const custOpt = document.createElement('option');
       custOpt.value = '__custom__';
-      custOpt.textContent = 'Custom model ID...';
+      custOpt.textContent = 'Type another model ID...';
       sel.appendChild(custOpt);
-
-      if (preferred && unique.includes(preferred)) {
-        sel.value = preferred;
-        customInp.style.display = 'none';
-      } else if (preferred && unique.length === 0) {
-        sel.value = '__custom__';
-        customInp.value = preferred;
-        customInp.style.display = 'block';
-      } else if (unique.length > 0) {
-        sel.value = unique[0];
-        customInp.style.display = 'none';
-      } else {
-        sel.value = '__custom__';
-        customInp.style.display = 'block';
-      }
+      sel.value = preferred && unique.includes(preferred) ? preferred : unique[0] || '__custom__';
+      customInp.hidden = sel.value !== '__custom__';
     }
 
     function readAiFormConfig() {
+      const prov = aiUi.provider;
+      const base = loadAiConfig(prov);
       const selVal = $('aiModelSelect').value;
-      const model = selVal === '__custom__' ? $('aiModelCustom').value.trim() : selVal.trim();
+      const formModel = selVal === '__custom__' ? $('aiModelCustom').value.trim() : selVal.trim();
       return {
-        provider: $('aiProvider').value,
-        endpoint: $('aiEndpoint').value.trim(),
-        model,
-        apiKey: $('aiApiKey').value.trim()
+        ...base,
+        endpoint: AI.PROVIDERS[prov].hasEndpoint ? $('aiEndpoint').value.trim() || base.endpoint : base.endpoint,
+        model: formModel || base.model,
+        apiKey: serverManaged(prov) ? 'server-managed' : $('aiApiKey').value.trim()
       };
     }
 
-    function syncAiProviderFields(prov) {
-      const meta = AI.PROVIDERS[prov] || AI.PROVIDERS.ollama;
+    function showConnectedSummary(show) {
+      const prov = aiUi.provider;
       const cfg = loadAiConfig(prov);
-      const serverManaged = AI.isHosted() && !!(state.hostedProviders && state.hostedProviders[prov]);
-      $('aiEndpointWrap').style.display = meta.hasEndpoint ? 'flex' : 'none';
-      $('aiApiKeyWrap').style.display = meta.needsKey && !serverManaged ? 'flex' : 'none';
-      if ($('aiModelSettings')) $('aiModelSettings').style.display = AI.isHosted() ? 'none' : '';
-      $('aiEndpoint').value = cfg.endpoint;
-      $('aiApiKey').value = cfg.apiKey;
-      $('aiProviderHint').textContent =
-        serverManaged
-          ? `Uses the ${meta.label} key configured by your administrator.`
-          : prov === 'gemini'
-            ? 'Free tier available at Google AI Studio (aistudio.google.com/apikey). Your key is saved in this browser and sent directly to Google.'
-            : prov === 'openai'
-              ? 'Requires an OpenAI API key with API billing enabled. A ChatGPT subscription does not include API usage.'
-            : prov === 'ollama'
-              ? 'Runs locally on this PC. Install Ollama and a vision model; no API key is needed.'
-              : prov === 'lmstudio'
-                ? "Runs locally on this PC. Start LM Studio's local server and load a vision model."
-                : 'Enter your API key (stored only in your browser).';
-      const defaults = RECOMMENDED_MODELS[prov] || [meta.defaultModel];
-      const list = cfg.model && !defaults.includes(cfg.model) ? [cfg.model, ...defaults] : defaults;
-      populateModelSelect(list, cfg.model || defaults[0]);
-      $('aiConnStatus').textContent = '';
+      $('aiConnected').hidden = !show;
+      $('aiSetup').hidden = !!show;
+      if (show) {
+        $('aiConnectedName').textContent = `Connected to ${AI.PROVIDERS[prov].label}`;
+        $('aiConnectedModel').textContent = serverManaged(prov)
+          ? `Team key set up by your administrator · ${cfg.model}`
+          : `Model ${cfg.model}${cfg.modelPinned ? '' : ' (picked automatically)'}${AI.PROVIDERS[prov].cloud ? ' · key saved in this browser' : ''}`;
+      }
+      updateRunButton();
     }
 
+    function updateRunButton() {
+      const btn = $('btnRunAi');
+      if (aiUi.run) return;
+      const direct = $('paneAiDirect') && !$('paneAiDirect').hidden;
+      btn.hidden = !direct;
+      const cfg = loadAiConfig(aiUi.provider);
+      const hasKey = !AI.PROVIDERS[aiUi.provider].needsKey || serverManaged(aiUi.provider) || !!$('aiApiKey').value.trim();
+      btn.disabled = !hasKey;
+      btn.textContent = cfg.verified || !AI.PROVIDERS[aiUi.provider].needsKey ? 'Analyze Plan & Place RCP' : 'Connect & Analyze Plan';
+      $('aiFooterHint').textContent = !direct ? '' : hasKey ? '' : `Paste a ${AI.PROVIDERS[aiUi.provider].short} key to continue.`;
+    }
+
+    function selectProvider(prov, { userClick = false } = {}) {
+      aiUi.provider = prov;
+      const meta = AI.PROVIDERS[prov];
+      const cfg = loadAiConfig(prov);
+      const managed = serverManaged(prov);
+      renderProviderGrid();
+      $('aiKeyBlock').hidden = !meta.needsKey || managed;
+      $('aiEndpointWrap').hidden = !meta.hasEndpoint;
+      $('aiEndpoint').value = cfg.endpoint;
+      $('aiApiKey').value = managed ? '' : cfg.apiKey;
+      $('aiApiKey').type = 'password';
+      $('btnForgetKey').hidden = !(meta.needsKey && !managed && cfg.apiKey);
+      if (meta.keyUrl) {
+        $('aiGetKeyLink').href = meta.keyUrl;
+        $('aiGetKeyLink').innerHTML = `Get a key at ${esc(meta.keySite)} &#8599;`;
+      }
+      $('aiApiKey').placeholder = meta.keyHint ? `Paste your ${meta.short} key (${meta.keyHint.replace(/^.*start with /, 'starts with ').replace(/\.$/, '')})` : 'Paste your API key';
+      $('aiPrivacy').textContent = managed
+        ? 'Plans are sent to the AI service through this website only when you click Analyze.'
+        : meta.cloud
+          ? `Your key is saved only in this browser and is sent straight to ${meta.short}, never to Crediff.`
+          : 'Runs on this PC. The plan never leaves your computer.';
+      populateModelSelect(aiUi.models[prov] || [cfg.model], cfg.model);
+      if (cfg.verified && (managed || !meta.needsKey || cfg.apiKey)) setKeyStatus('ok', `&#10003; Connected · model <b>${esc(cfg.model)}</b>`);
+      else setKeyStatus('', '');
+      $('aiError').hidden = true;
+      if (userClick) lsSet('rcp_ai_provider', prov);
+      updateRunButton();
+      if (userClick && (managed || (!meta.needsKey && meta.hasEndpoint))) verifyKey({ quiet: false });
+      else if (userClick && meta.needsKey && !cfg.apiKey) setTimeout(() => $('aiApiKey').focus(), 30);
+    }
+
+    // Checks the key (free model-list call), picks the model and saves everything. Returns true when connected.
+    async function verifyKey({ quiet = false } = {}) {
+      const prov = aiUi.provider;
+      const meta = AI.PROVIDERS[prov];
+      const cfg = readAiFormConfig();
+      if (meta.needsKey && !serverManaged(prov)) {
+        const fmt = AI.checkKeyFormat(prov, cfg.apiKey);
+        if (!cfg.apiKey) { if (!quiet) setKeyStatus('err', fmt.message); return false; }
+        if (fmt.wrongProvider && visibleProviders().includes(fmt.wrongProvider)) {
+          // The key belongs to another service: switch to it automatically and carry the key over
+          const key = cfg.apiKey;
+          selectProvider(fmt.wrongProvider, { userClick: true });
+          $('aiApiKey').value = key;
+          const other = AI.PROVIDERS[fmt.wrongProvider].short;
+          setKeyStatus('busy', `That is ${/^[aeiou]/i.test(other) ? 'an' : 'a'} ${other} key, so ${other} is now selected. Checking...`);
+          return verifyKey({ quiet });
+        }
+      }
+      const seq = ++aiUi.verifySeq;
+      setKeyStatus('busy', meta.cloud ? `Checking your ${meta.short} key...` : `Looking for ${meta.short} on this PC...`);
+      $('btnTestAi').disabled = true;
+      try {
+        const { model, models } = await AI.verifyConnection(cfg);
+        if (seq !== aiUi.verifySeq) return false;
+        aiUi.models[prov] = models;
+        const finalCfg = { ...cfg, model };
+        saveAiConfig(finalCfg, { verified: true });
+        populateModelSelect(models, model);
+        $('btnForgetKey').hidden = !(meta.needsKey && !serverManaged(prov));
+        setKeyStatus('ok', `&#10003; Connected · model <b>${esc(model)}</b>`);
+        renderProviderGrid();
+        updateRunButton();
+        return true;
+      } catch (err) {
+        if (seq !== aiUi.verifySeq) return false;
+        lsSet(`rcp_ai_${prov}_ok`, null);
+        const tip = err.kind === 'network' || err.kind === 'busy' ? ' <button type="button" data-retry-verify>Try again</button>' : '';
+        setKeyStatus('err', esc(err.message) + tip);
+        const retry = document.querySelector('[data-retry-verify]');
+        if (retry) retry.addEventListener('click', () => verifyKey());
+        renderProviderGrid();
+        updateRunButton();
+        return false;
+      } finally {
+        if (seq === aiUi.verifySeq) $('btnTestAi').disabled = false;
+      }
+    }
+
+    let keyTimer = null;
+    $('aiApiKey').addEventListener('input', () => {
+      lsSet(`rcp_ai_${aiUi.provider}_ok`, null);
+      updateRunButton();
+      clearTimeout(keyTimer);
+      const v = $('aiApiKey').value.trim();
+      if (!v) { setKeyStatus('', ''); return; }
+      const fmt = AI.checkKeyFormat(aiUi.provider, v);
+      if (fmt.ok || fmt.wrongProvider || v.length >= 30) keyTimer = setTimeout(() => verifyKey({ quiet: true }), 600);
+      else setKeyStatus('', '');
+    });
+    $('aiApiKey').addEventListener('paste', () => {
+      clearTimeout(keyTimer);
+      setTimeout(() => {
+        $('aiApiKey').value = $('aiApiKey').value.trim().replace(/^["']|["']$/g, '');
+        verifyKey();
+      }, 0);
+    });
+    $('aiApiKey').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); $('btnRunAi').click(); }
+    });
+    $('btnKeyShow').addEventListener('click', () => {
+      const inp = $('aiApiKey');
+      inp.type = inp.type === 'password' ? 'text' : 'password';
+    });
+    $('btnKeyPaste').addEventListener('click', async () => {
+      try {
+        const t = (await navigator.clipboard.readText()).trim().replace(/^["']|["']$/g, '');
+        if (!t) throw new Error('empty');
+        $('aiApiKey').value = t;
+        verifyKey();
+      } catch {
+        setKeyStatus('warn', 'Your browser blocked clipboard access. Click in the box and press Ctrl+V.');
+        $('aiApiKey').focus();
+      }
+    });
+    $('btnForgetKey').addEventListener('click', () => {
+      const prov = aiUi.provider;
+      for (const k of ['key', 'ok', 'model', 'pinned']) lsSet(`rcp_ai_${prov}_${k}`, null);
+      delete aiUi.models[prov];
+      selectProvider(prov);
+      setKeyStatus('ok', 'Key removed from this browser.');
+    });
+    $('btnTestAi').addEventListener('click', () => verifyKey());
+    $('btnAiChange').addEventListener('click', () => {
+      showConnectedSummary(false);
+      selectProvider(aiUi.provider);
+    });
+    $('aiEndpoint').addEventListener('change', () => {
+      lsSet(`rcp_ai_${aiUi.provider}_endpoint`, $('aiEndpoint').value.trim());
+      verifyKey();
+    });
     $('aiModelSelect').addEventListener('change', () => {
       const isCustom = $('aiModelSelect').value === '__custom__';
-      $('aiModelCustom').style.display = isCustom ? 'block' : 'none';
-      if (isCustom) $('aiModelCustom').focus();
+      $('aiModelCustom').hidden = !isCustom;
+      if (isCustom) { $('aiModelCustom').focus(); return; }
+      lsSet(`rcp_ai_${aiUi.provider}_model`, $('aiModelSelect').value);
+      lsSet(`rcp_ai_${aiUi.provider}_pinned`, '1');
+      setKeyStatus('ok', `Model set to <b>${esc($('aiModelSelect').value)}</b>.`);
     });
+    $('aiModelCustom').addEventListener('change', () => {
+      const v = $('aiModelCustom').value.trim();
+      if (!v) return;
+      lsSet(`rcp_ai_${aiUi.provider}_model`, v);
+      lsSet(`rcp_ai_${aiUi.provider}_pinned`, '1');
+      setKeyStatus('ok', `Model set to <b>${esc(v)}</b>.`);
+    });
+    $('btnModelAuto').addEventListener('click', () => {
+      lsSet(`rcp_ai_${aiUi.provider}_pinned`, null);
+      lsSet(`rcp_ai_${aiUi.provider}_model`, null);
+      verifyKey();
+    });
+    $('btnFetchModels').addEventListener('click', () => verifyKey());
 
-    // AI modal tabs
+    // ---------- tabs ----------
     function setAiTab(mode) {
       const direct = mode === 'direct';
       $('tabAiDirect').classList.toggle('active', direct);
       $('tabAiDesktop').classList.toggle('active', !direct);
-      $('paneAiDirect').style.display = direct ? 'flex' : 'none';
-      $('paneAiDesktop').style.display = direct ? 'none' : 'flex';
-      $('btnRunAi').style.display = direct ? 'inline-flex' : 'none';
+      $('tabAiDirect').setAttribute('aria-selected', direct ? 'true' : 'false');
+      $('tabAiDesktop').setAttribute('aria-selected', direct ? 'false' : 'true');
+      $('paneAiDirect').hidden = !direct;
+      $('paneAiDesktop').hidden = direct;
+      if (!direct) {
+        refreshDesktopApps();
+        if (AI.isHosted()) showLiveConnector();
+      }
+      updateRunButton();
     }
     $('tabAiDirect').addEventListener('click', () => setAiTab('direct'));
     $('tabAiDesktop').addEventListener('click', () => setAiTab('desktop'));
 
-    async function tryAutoFillLocalModels(prov) {
-      if (prov !== 'ollama' && prov !== 'lmstudio') return;
-      try {
-        const models = await AI.listModels(readAiFormConfig());
-        const current = readAiFormConfig().model;
-        const visionFirst = models.find((m) => AI.isLikelyVisionModel(m));
-        const pick = models.includes(current) ? current : (visionFirst || models[0]);
-        if (models.length > 0) {
-          populateModelSelect(models, pick);
-          $('aiConnStatus').style.color = '#6ee7b7';
-          $('aiConnStatus').textContent = `Local ${prov} ready: ${models.join(', ')}`;
-        }
-      } catch {
-        // Local daemon not running right now
-      }
+    // ---------- open ----------
+    function openAiModal(tab) {
+      const cfg = loadAiConfig();
+      aiUi.provider = cfg.provider;
+      $('aiError').hidden = true;
+      $('aiProgress').hidden = true;
+      $('desktopLaunchMsg').textContent = '';
+      selectProvider(cfg.provider);
+      showConnectedSummary(cfg.verified && (!AI.PROVIDERS[cfg.provider].needsKey || !!cfg.apiKey));
+      setAiTab(tab || 'direct');
+      openModal('aiModal');
+      if (!cfg.verified && !AI.PROVIDERS[cfg.provider].needsKey) verifyKey({ quiet: true });
+      if (!AI.isHosted()) refreshDesktopApps();
     }
 
     $('btnAiDetect').addEventListener('click', () => {
       if (!state.hasPlan) {
-        setStatus('Upload a PDF or Image first.');
+        setStatus('Upload a PDF or Image first, then click AI Detect.');
         return;
       }
-      const cfg = loadAiConfig();
-      $('aiProvider').value = cfg.provider;
-      syncAiProviderFields(cfg.provider);
-      $('aiError').style.display = 'none';
-      if ($('desktopLaunchMsg')) $('desktopLaunchMsg').textContent = '';
-      setAiTab(AI.isHosted() ? 'direct' : 'desktop');
-      openModal('aiModal');
-      if (!AI.isHosted()) {
-        tryAutoFillLocalModels(cfg.provider);
-        refreshDesktopApps();
+      openAiModal('direct');
+    });
+
+    // ---------- analyze ----------
+    function setProgress(step) {
+      const order = ['prepare', 'send', 'read', 'place'];
+      const idx = order.indexOf(step === 'repair' ? 'read' : step === 'done' ? 'place' : step);
+      document.querySelectorAll('#aiProgress li').forEach((li, i) => {
+        li.classList.toggle('done', i < idx);
+        li.classList.toggle('active', i === idx);
+      });
+    }
+
+    function stopAiRun(reason) {
+      if (aiUi.run) {
+        aiUi.run.controller.abort();
+        if (reason) setStatus(reason);
       }
-    });
+    }
 
-    $('aiProvider').addEventListener('change', () => {
-      const prov = $('aiProvider').value;
-      syncAiProviderFields(prov);
-      tryAutoFillLocalModels(prov);
-    });
+    function showAiError(err) {
+      const box = $('aiError');
+      const prov = aiUi.provider;
+      let extra = '';
+      if (err.kind === 'key' || err.kind === 'billing') extra = ' <button type="button" data-ai-fix>Change key / service</button>';
+      else if (err.kind !== 'aborted') extra = ' <button type="button" data-ai-retry>Try again</button>';
+      box.innerHTML = esc(err.message || String(err)) + extra;
+      box.hidden = false;
+      box.querySelector('[data-ai-fix]')?.addEventListener('click', () => {
+        lsSet(`rcp_ai_${prov}_ok`, null);
+        showConnectedSummary(false);
+        selectProvider(prov);
+        box.hidden = true;
+        $('aiApiKey').focus();
+      });
+      box.querySelector('[data-ai-retry]')?.addEventListener('click', () => $('btnRunAi').click());
+    }
 
-    $('btnFetchModels').addEventListener('click', async () => {
-      const cfg = readAiFormConfig();
-      saveAiConfig(cfg);
-      $('aiError').style.display = 'none';
-      $('aiConnStatus').textContent = 'Fetching installed/available models...';
+    $('btnRunAi').addEventListener('click', async () => {
+      if (aiUi.run) { stopAiRun('Stopped the AI analysis.'); return; }
+      if (!state.hasPlan) { showAiError({ message: 'Upload a PDF or image first.' }); return; }
+      const prov = aiUi.provider;
+      const meta = AI.PROVIDERS[prov];
+      $('aiError').hidden = true;
+      // Not connected yet: connect first (one click does both)
+      if (!loadAiConfig(prov).verified || (meta.needsKey && !serverManaged(prov) && $('aiApiKey').value.trim() !== loadAiConfig(prov).apiKey)) {
+        const ok = await verifyKey();
+        if (!ok) return;
+      }
+      const cfg = loadAiConfig(prov);
+      showConnectedSummary(true);
+      const controller = new AbortController();
+      const t0 = Date.now();
+      aiUi.run = { controller };
+      const btn = $('btnRunAi');
+      btn.textContent = 'Stop';
+      btn.classList.add('stop');
+      btn.disabled = false;
+      $('aiProgress').hidden = false;
+      setProgress('prepare');
+      const tick = setInterval(() => {
+        const sec = Math.round((Date.now() - t0) / 1000);
+        $('aiElapsed').textContent = `${sec}s`;
+        setStatus(`AI is reading the plan with ${meta.short}... ${sec}s`);
+      }, 1000);
       try {
-        const models = await AI.listModels(cfg);
-        const visionFirst = models.find((m) => AI.isLikelyVisionModel(m));
-        const pick = models.includes(cfg.model) ? cfg.model : (visionFirst || models[0]);
-        populateModelSelect(models, pick);
-        $('aiConnStatus').style.color = '#6ee7b7';
-        $('aiConnStatus').textContent = `Found ${models.length} model(s). Select from Model ID dropdown.`;
+        const { res, mergeRegion } = await runAiDetectSmart(cfg, { signal: controller.signal, onProgress: setProgress });
+        setProgress('place');
+        pushUndo();
+        applyAiFloorPlanResult(res, { mergeRegion });
+        await runGenerate();
+        setProgress('done');
+        document.querySelectorAll('#aiProgress li').forEach((li) => { li.classList.remove('active'); li.classList.add('done'); });
+        closeModal('aiModal');
+        setStatus(`${meta.short} found ${state.rooms.length} room(s); placed ${state.fixtures.length} fittings in ${Math.round((Date.now() - t0) / 1000)}s. Drag any fitting to adjust.`);
       } catch (err) {
-        $('aiConnStatus').style.color = '#fca5a5';
-        $('aiConnStatus').textContent = err.message;
+        $('aiProgress').hidden = true;
+        if (err.aborted) setStatus('Stopped the AI analysis.');
+        else {
+          showAiError(err);
+          setStatus(`AI could not finish: ${err.message}`);
+        }
+      } finally {
+        clearInterval(tick);
+        aiUi.run = null;
+        btn.classList.remove('stop');
+        $('aiElapsed').textContent = '';
+        updateRunButton();
       }
     });
 
-    $('btnTestAi').addEventListener('click', async () => {
-      const cfg = readAiFormConfig();
-      saveAiConfig(cfg);
-      $('aiError').style.display = 'none';
-      $('aiConnStatus').style.color = '#94a3b8';
-      $('aiConnStatus').textContent = 'Testing connection...';
+    // Closing the window stops a running analysis
+    document.querySelectorAll('[data-close="aiModal"]').forEach((b) => b.addEventListener('click', () => stopAiRun('Stopped the AI analysis.')));
+
+    // ---------- External AI apps (Claude Desktop, Cursor, VS Code, Windsurf, ChatGPT ...) ----------
+    const APP_LOOK = {
+      claude: { letter: 'C', color: '#d97757', desc: 'Claude reads the plan and places the RCP here by itself.' },
+      chatgpt: { letter: 'G', color: '#10a37f', desc: 'ChatGPT connects through the live Crediff RCP website (it cannot reach this PC).' },
+      cursor: { letter: 'Cu', color: '#111827', desc: 'Cursor agent places the RCP through the Crediff connector.' },
+      windsurf: { letter: 'W', color: '#0e7490', desc: 'Windsurf agent places the RCP through the Crediff connector.' },
+      vscode: { letter: 'VS', color: '#0066b8', desc: 'Copilot agent mode in VS Code places the RCP through the Crediff connector.' },
+      antigravity: { letter: 'A', color: '#4f46e5', desc: 'Antigravity agent places the RCP through the Crediff connector.' },
+      ollama: { letter: 'L', color: '#475569', desc: 'Local AI on this PC. Use it under Built-in AI.' },
+      lmstudio: { letter: 'S', color: '#7c3aed', desc: 'Local AI on this PC. Use it under Built-in AI.' }
+    };
+    const LIVE_SITE = 'https://rcp-web-tool.vercel.app';
+    const AI_PROMPT = 'Place the RCP on the plan open in Crediff RCP';
+
+    function setLaunchMsg(kind, text) {
+      const msg = $('desktopLaunchMsg');
+      msg.className = 'key-status' + (kind ? ' ' + kind : '');
+      msg.innerHTML = kind === 'busy' ? `<span class="spinner"></span><span>${esc(text)}</span>` : esc(text);
+    }
+
+    async function postJson(url, body) {
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+      if (r.status === 404) throw new Error('The RCP server on this PC is an older version. Close the black Crediff RCP Web Tool window and double-click Start-RcpWebTool.bat once.');
+      const d = await r.json().catch(() => ({ error: 'Unexpected reply from the RCP server.' }));
+      if (!r.ok) throw new Error(d.error || 'The RCP server could not do that.');
+      return d;
+    }
+
+    async function copyText(text, okMsg) {
       try {
-        const reply = await AI.testConnection(cfg);
-        $('aiConnStatus').style.color = '#6ee7b7';
-        $('aiConnStatus').textContent = `Connected OK (${reply.slice(0, 40)}).`;
-      } catch (err) {
-        $('aiConnStatus').style.color = '#fca5a5';
-        $('aiConnStatus').textContent = err.message;
+        await navigator.clipboard.writeText(text);
+        setLaunchMsg('ok', okMsg);
+        return true;
+      } catch {
+        setLaunchMsg('warn', 'Your browser blocked copying. Select the text and press Ctrl+C.');
+        return false;
       }
-    });
+    }
 
-    const MCP_DESKTOP_PROMPT =
-      'Use the Crediff RCP tools to inspect the open plan, trace every room and visible bed, place the RCP, and check the result. Keep rooms inside their walls, do not overlap rooms, keep lights out of bathrooms and off beds, and verify all wall and clearance checks before finishing.';
-    const VISION_DESKTOP_PROMPT =
-      'Analyze the attached floor plan. Return only the room, bed, and scale-calibration JSON requested below. Trace all rooms inside their walls and mark visible beds. Do not invent rooms, dimensions, or fixture locations; Crediff RCP will place and check the fixtures.';
+    $('btnCopyPrompt').addEventListener('click', () => copyText(AI_PROMPT, 'Copied. Paste it into your AI app and send.'));
 
-    // Desktop AI Apps: detect installed apps, configure MCP, open & give prompt directly
+    // Opens the app with the request already typed in: nothing to copy
+    async function launchApp(app) {
+      setLaunchMsg('busy', `Opening ${app.name}...`);
+      const d = await postJson('/api/desktop-apps/open', { id: app.id, path: app.path, prompt: AI_PROMPT });
+      setLaunchMsg(d.configuredMcp ? 'ok' : 'warn', d.configuredMcp
+        ? `${app.name} is open with the request typed in. Press Enter there: it places the RCP here and checks it.${app.liveConnected ? '' : ' If the Crediff tools are not listed yet, restart ' + app.name + ' once.'}`
+        : `${app.name} opened, but the Crediff connector is not set up. Click Connect first.`);
+    }
+
+    async function connectApp(app) {
+      setLaunchMsg('busy', `Connecting ${app.name}...`);
+      if (app.id === 'claude') {
+        const d = await postJson('/api/claude/install', {});
+        setLaunchMsg('ok', d.alreadyInstalled
+          ? 'Claude Desktop already has the Crediff RCP extension. Click Open & Place RCP.'
+          : 'Claude Desktop is showing its install window: click Install. This turns green when Claude is connected.' + (d.removedOld ? ' (The old manual setup was replaced.)' : ''));
+      } else {
+        await postJson('/api/mcp/connect', { id: app.id });
+        setLaunchMsg('ok', `${app.name} is connected. Restart ${app.name} once, then click Open & Place RCP.`);
+      }
+      refreshDesktopApps();
+    }
+
+    let appsBusy = false;
     async function refreshDesktopApps() {
-      if (AI.isHosted()) return;
+      if (AI.isHosted() || appsBusy) return;
       const listEl = $('desktopAppsList');
-      if (!listEl) return;
+      appsBusy = true;
       try {
         const res = await (await fetch('/api/desktop-apps', { cache: 'no-store' })).json();
-        const apps = res.apps || [];
+        const apps = (res.apps || []).slice().sort((a, b) => (b.liveConnected - a.liveConnected) || (b.mcpCapable - a.mcpCapable));
+        $('extAppsDot').hidden = !apps.some((a) => a.liveConnected);
         listEl.innerHTML = '';
-        const needsReply = apps.some((app) =>
-          !app.mcpCapable && app.id !== 'ollama' && app.id !== 'lmstudio'
-        );
-        if ($('desktopReplyCard')) $('desktopReplyCard').style.display = needsReply ? 'flex' : 'none';
         if (apps.length === 0) {
-          listEl.innerHTML = '<div style="color:var(--muted);padding:6px 0;">No supported desktop AI apps detected on this PC.</div>';
+          listEl.innerHTML = '<div class="app-empty">No AI apps found on this PC. Install Claude Desktop, Cursor or VS Code, or use the live website with Claude or ChatGPT in the browser.</div>';
           return;
         }
         for (const app of apps) {
+          const look = APP_LOOK[app.id] || { letter: app.name.slice(0, 1).toUpperCase(), color: '#334155', desc: '' };
+          const local = app.id === 'ollama' || app.id === 'lmstudio';
+          const chip = app.liveConnected
+            ? '<span class="chip ok">Connected</span>'
+            : app.mcpCapable
+              ? app.mcpConfigured ? '<span class="chip info">Set up · start app</span>' : '<span class="chip warn">Not connected</span>'
+              : local ? '<span class="chip">Local model</span>' : '';
           const row = document.createElement('div');
-          row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.55);';
-          const left = document.createElement('div');
-          left.style.cssText = 'display:flex;align-items:center;gap:8px;min-width:0;';
-          const badgeTxt = app.liveConnected ? 'Connected' : app.mcpCapable ? (app.mcpConfigured ? 'Ready' : 'Auto-Setup') : 'Chat App';
-          const badgeColor = app.liveConnected ? '#10b981' : app.mcpConfigured ? '#38bdf8' : '#94a3b8';
-          left.innerHTML = `<span style="width:22px;height:22px;border-radius:6px;background:rgba(56,189,248,0.16);color:#38bdf8;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:11px;flex-shrink:0;">${app.name.slice(0, 1).toUpperCase()}</span>` +
-            `<div style="min-width:0;"><div style="font-weight:600;color:#f1f5f9;">${app.name}</div></div>` +
-            `<span class="pill" style="border-color:${badgeColor};color:${badgeColor};font-size:10px;padding:1px 6px;">${badgeTxt}</span>`;
-
-          const btn = document.createElement('button');
-          btn.className = app.mcpCapable || app.id === 'chatgpt' ? 'primary' : '';
-          btn.style.cssText = 'padding:5px 10px;font-size:11px;flex-shrink:0;';
-          btn.textContent = app.id === 'ollama' || app.id === 'lmstudio'
-            ? 'Open App'
-            : app.mcpCapable ? 'Open & Place RCP' : 'Send Plan & Prompt';
-          btn.addEventListener('click', async () => {
-            const msg = $('desktopLaunchMsg');
-            btn.disabled = true;
-            msg.style.color = '#94a3b8';
-            msg.textContent = `Opening ${app.name} and sending prompt...`;
-            try {
-              const prompt = app.mcpCapable
-                ? MCP_DESKTOP_PROMPT
-                : `${VISION_DESKTOP_PROMPT}\n\n${AI.buildFloorPlanPrompt(state.ruleSet.roomTypes, state.specMode, state.pdfTextHints)}`;
-              const imageDataUrl = !app.mcpCapable && state.hasPlan ? AI.canvasToPngDataUrl(state.baseCanvas, 1800, true) : '';
-              if (imageDataUrl) {
-                const W = state.baseCanvas.width || 1, H = state.baseCanvas.height || 1;
-                const k = Math.min(1, 1800 / Math.max(W, H));
-                AI.setLastImageSize(Math.round(W * k), Math.round(H * k));
-              }
-              const r = await fetch('/api/desktop-apps/open', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: app.id, path: app.path, prompt, imageDataUrl })
-              });
-              const d = await r.json().catch(() => ({ error: 'Failed to launch desktop app.' }));
-              if (!r.ok) throw new Error(d.error || 'Failed to launch desktop app.');
-              msg.style.color = '#6ee7b7';
-              if (app.mcpCapable && d.configuredMcp) {
-                msg.textContent = `Opened ${app.name} with Crediff MCP. Press Enter to place and check the RCP.`;
-              } else if (app.mcpCapable) {
-                msg.style.color = '#fcd34d';
-                msg.textContent = `Opened ${app.name}, but Crediff MCP is not connected. Click Connect Claude once, then retry.`;
-              } else if (app.id === 'ollama' || app.id === 'lmstudio') {
-                msg.textContent = `Opened ${app.name}. To analyze this plan, select it under Use AI in RCP and choose a loaded vision model.`;
-              } else if (d.savedPngPath) {
-                msg.textContent = `Plan and JSON-only prompt opened in ${app.name}. Review them and press Enter; then paste its JSON reply below.`;
-              } else {
-                msg.style.color = '#fcd34d';
-                msg.textContent = `Opened ${app.name}, but the plan image was not attached. Try again or choose another detected app.`;
-              }
-              refreshDesktopApps();
-            } catch (err) {
-              msg.style.color = '#fca5a5';
-              msg.textContent = err.message;
-            } finally {
-              btn.disabled = false;
+          row.className = 'app-row';
+          row.innerHTML =
+            `<span class="app-logo" style="background:${look.color}">${esc(look.letter)}</span>` +
+            `<div class="app-info"><div class="app-name">${esc(app.name)} ${chip}</div><div class="app-desc">${esc(look.desc)}</div></div>` +
+            '<div class="app-actions"></div>';
+          const actions = row.querySelector('.app-actions');
+          const addBtn = (label, cls, fn) => {
+            const b = document.createElement('button');
+            b.textContent = label;
+            if (cls) b.className = cls;
+            b.addEventListener('click', async () => {
+              b.disabled = true;
+              try { await fn(); } catch (err) { setLaunchMsg('err', err.message || String(err)); } finally { b.disabled = false; }
+            });
+            actions.appendChild(b);
+          };
+          if (local) {
+            addBtn('Use as Built-in AI', '', async () => { setAiTab('direct'); showConnectedSummary(false); selectProvider(app.id, { userClick: true }); });
+          } else if (app.mcpCapable) {
+            if (!app.mcpConfigured && !app.liveConnected) addBtn('Connect', 'primary', () => connectApp(app));
+            else {
+              if (app.id === 'claude' && !app.liveConnected) addBtn('Reinstall', '', () => connectApp(app));
+              addBtn('Open & Place RCP', 'primary', () => launchApp(app));
             }
-          });
-          row.appendChild(left);
-          const actions = document.createElement('div');
-          actions.style.cssText = 'display:flex;align-items:center;gap:6px;flex-shrink:0;';
-          if (app.id === 'claude') {
-            const extBtn = document.createElement('button');
-            extBtn.style.cssText = 'padding:5px 8px;font-size:11px;';
-            extBtn.textContent = app.liveConnected ? 'Update Ext' : 'Install Ext';
-            extBtn.title = 'Install or update the Crediff RCP extension in Claude Desktop';
-            extBtn.addEventListener('click', () => $('btnInstallClaude')?.click());
-            actions.appendChild(extBtn);
+          } else if (app.id === 'chatgpt') {
+            addBtn('Open live website', '', async () => { window.open(LIVE_SITE, '_blank', 'noopener,noreferrer'); });
+          } else {
+            continue;
           }
-          actions.appendChild(btn);
-          row.appendChild(actions);
           listEl.appendChild(row);
         }
       } catch {
-        listEl.innerHTML = '<div style="color:#fca5a5;">Could not scan desktop apps.</div>';
-      }
-    }
-
-    // Claude Desktop: live connection state from the RCP extension's heartbeat
-    async function refreshClaudeState() {
-      if (AI.isHosted()) return;
-      const box = $('claudeState');
-      const card = $('claudeExtCard');
-      const btn = $('btnInstallClaude');
-      if (!box) return;
-      try {
-        const st = await (await fetch('/api/bridge/status', { cache: 'no-store' })).json();
-        if (st.claudeConnected) {
-          box.innerHTML = '&#10003; <b>Claude Desktop is connected.</b>';
-          box.style.borderColor = '#10b981';
-          if (btn) { btn.textContent = 'Reinstall'; btn.className = ''; }
-          if (card) card.style.display = 'none';
-        } else {
-          box.innerHTML = '<b>Claude Desktop is not connected yet.</b> Click Connect Claude once to enable live plan reading.';
-          box.style.borderColor = '#f59e0b';
-          if (btn) { btn.textContent = 'Connect Claude'; btn.className = 'primary'; }
-          if (card) card.style.display = 'flex';
-        }
-      } catch {
-        box.textContent = 'Could not check Claude Desktop.';
+        listEl.innerHTML = '<div class="app-empty">Could not check the AI apps on this PC.</div>';
+      } finally {
+        appsBusy = false;
       }
     }
     setInterval(() => {
-      if ($('aiModal').classList.contains('open') && $('paneAiDesktop').style.display !== 'none') refreshClaudeState();
+      if ($('aiModal').classList.contains('open') && !$('paneAiDesktop').hidden) refreshDesktopApps();
     }, 4000);
-    $('tabAiDesktop').addEventListener('click', () => {
-      refreshClaudeState();
-      refreshDesktopApps();
-    });
-    $('btnScanDesktopApps').addEventListener('click', refreshDesktopApps);
 
-    $('btnInstallClaude').addEventListener('click', async () => {
-      const msg = $('claudeInstallMsg');
+    // Settings snippet for any other MCP-capable app
+    $('mcpOtherCard').addEventListener('toggle', async () => {
+      if (!$('mcpOtherCard').open || $('mcpConfigText').value) return;
       try {
-        const r = await fetch('/api/claude/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        if (r.status === 404) {
-          throw new Error('The RCP server on this PC is an older version. Close the black Crediff RCP Web Tool window and double-click Start-RcpWebTool.bat once, then click Install again.');
-        }
-        const d = await r.json().catch(() => ({ error: 'Unexpected reply from the RCP server.' }));
-        if (!r.ok) throw new Error(d.error || 'Could not open the installer.');
-        msg.style.color = '#6ee7b7';
-        if (d.alreadyInstalled) {
-          msg.textContent = 'Already installed: Claude started this copy of the tool. Ask Claude to place the RCP.';
-          return;
-        }
-        msg.textContent = 'Claude Desktop is showing the install dialog: click Install. ' + (d.removedOld ? 'The old manual connection was removed. ' : '') + 'This box turns green when Claude is connected.';
-      } catch (err) {
-        msg.style.color = '#fca5a5';
-        msg.textContent = err.message;
+        const d = await (await fetch('/api/mcp/config', { cache: 'no-store' })).json();
+        $('mcpConfigText').value = JSON.stringify(d.config, null, 2);
+      } catch {
+        $('mcpConfigText').value = 'Could not read the connector settings from the RCP server.';
       }
     });
+    $('btnCopyMcpConfig').addEventListener('click', () => copyText($('mcpConfigText').value, 'Connector settings copied.'));
 
-    async function applyExternalAiReply(raw, msg) {
-      try {
-        if (!state.hasPlan) throw new Error('Upload a PDF or Image first.');
-        if (!raw.trim()) throw new Error('Paste the AI JSON reply first.');
-        const W = state.baseCanvas.width || 1, H = state.baseCanvas.height || 1;
-        const k = Math.min(1, 1800 / Math.max(W, H));
-        AI.setLastImageSize(Math.round(W * k), Math.round(H * k));
-        const parsed = AI.parseJsonBlock(raw);
-        const clean = AI.sanitizeFloorPlanResult(parsed, state.ruleSet.roomTypes, state.pdfTextHints);
-        if (!Array.isArray(clean.rooms) || clean.rooms.length === 0) {
-          throw new Error('The reply contains no usable rooms. Copy the complete JSON response and try again.');
-        }
-        applyAiFloorPlanResult(clean);
-        msg.style.color = '#94a3b8';
-        msg.textContent = 'Checking room geometry and placing RCP...';
-        await runGenerate();
-        closeModal('aiModal');
-      } catch (err) {
-        msg.style.color = '#fca5a5';
-        msg.textContent = err.message || 'Could not apply the AI reply.';
+    // ---------- Live website: personal connector link for Claude, ChatGPT, Cursor, VS Code ----------
+    const LIVE_APPS = [
+      {
+        id: 'claude', name: 'Claude', look: APP_LOOK.claude,
+        steps: 'Claude (web, desktop or phone): Settings → Connectors → Add custom connector → name it Crediff RCP and paste the link (already copied).',
+        button: 'Add to Claude', open: 'https://claude.ai/settings/connectors', copy: true
+      },
+      {
+        id: 'chatgpt', name: 'ChatGPT', look: APP_LOOK.chatgpt,
+        steps: 'ChatGPT: Settings → Apps & Connectors → Advanced settings → turn on Developer mode → Create → paste the link (already copied), Authentication: No authentication.',
+        button: 'Add to ChatGPT', open: 'https://chatgpt.com/#settings/Connectors', copy: true
+      },
+      {
+        id: 'cursor', name: 'Cursor', look: APP_LOOK.cursor, steps: 'One click: Cursor opens and asks to install the Crediff RCP connector.', button: 'Add to Cursor',
+        deeplink: (url) => `cursor://anysphere.cursor-deeplink/mcp/install?name=crediff-rcp&config=${btoa(JSON.stringify({ url }))}`
+      },
+      {
+        id: 'vscode', name: 'VS Code', look: APP_LOOK.vscode, steps: 'One click: VS Code opens and asks to install the Crediff RCP connector (use it in Copilot agent mode).', button: 'Add to VS Code',
+        deeplink: (url) => `vscode:mcp/install?${encodeURIComponent(JSON.stringify({ name: 'crediff-rcp', type: 'http', url }))}`
+      }
+    ];
+
+    const liveLink = { id: lsGet('rcp_live_link'), url: '' };
+
+    async function ensureLiveLink(forceNew = false) {
+      const r = await fetch('/api/live/link', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: forceNew ? '' : liveLink.id }) });
+      if (!r.ok) throw new Error('Could not create your connector link.');
+      const d = await r.json();
+      liveLink.id = d.id;
+      liveLink.url = d.url;
+      lsSet('rcp_live_link', d.id);
+      $('liveLinkUrl').value = d.url;
+      const note = $('liveAdminNote');
+      if (d.vercel && d.store !== 'redis') {
+        note.hidden = false;
+        note.textContent = 'Admin: for a reliable connection on Vercel, add free Upstash Redis once (Vercel project → Storage → Upstash Redis → Connect, then redeploy). Without it AI apps may sometimes not reach this page.';
+      } else note.hidden = true;
+      startLiveBridge();
+      return d;
+    }
+
+    function renderLiveApps() {
+      const listEl = $('liveAppList');
+      listEl.innerHTML = '';
+      for (const app of LIVE_APPS) {
+        const row = document.createElement('div');
+        row.className = 'app-row';
+        row.innerHTML =
+          `<span class="app-logo" style="background:${app.look.color}">${esc(app.look.letter)}</span>` +
+          `<div class="app-info"><div class="app-name">${esc(app.name)}</div><div class="app-steps">${esc(app.steps)}</div></div>` +
+          '<div class="app-actions"></div>';
+        const b = document.createElement('button');
+        b.className = 'primary';
+        b.textContent = app.button;
+        b.addEventListener('click', async () => {
+          try {
+            if (!liveLink.url) await ensureLiveLink();
+            if (app.deeplink) {
+              window.location.href = app.deeplink(liveLink.url);
+              setLaunchMsg('ok', `${app.name} should open and ask to add Crediff RCP. Confirm there, then ask it the request below.`);
+            } else {
+              if (app.copy) await copyText(liveLink.url, `Link copied. In ${app.name}, paste it as a new connector.`);
+              window.open(app.open, '_blank', 'noopener,noreferrer');
+            }
+          } catch (err) {
+            setLaunchMsg('err', err.message || String(err));
+          }
+        });
+        row.querySelector('.app-actions').appendChild(b);
+        listEl.appendChild(row);
       }
     }
 
-    $('btnApplyDesktopReply')?.addEventListener('click', () =>
-      applyExternalAiReply($('desktopExternalReply')?.value || '', $('desktopExternalMsg'))
-    );
-
-    $('btnRunAi').addEventListener('click', async () => {
-      const cfg = readAiFormConfig();
-      saveAiConfig(cfg);
-      const errBox = $('aiError');
-      errBox.style.display = 'none';
-
-      const btn = $('btnRunAi');
-      btn.disabled = true;
-      btn.textContent = 'Analyzing Plan...';
-      try {
-        const { res, mergeRegion } = await runAiDetectSmart(cfg);
-        applyAiFloorPlanResult(res, { mergeRegion });
-        closeModal('aiModal');
-        runGenerate();
-      } catch (err) {
-        errBox.textContent = err.message;
-        errBox.style.display = 'block';
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Detect Rooms & Place RCP';
-      }
+    async function showLiveConnector() {
+      renderLiveApps();
+      try { await ensureLiveLink(); } catch (err) { setLaunchMsg('err', err.message); }
+      updateLiveStatus();
+    }
+    $('btnCopyLiveLink').addEventListener('click', () => copyText($('liveLinkUrl').value, 'Connector link copied.'));
+    $('btnNewLiveLink').addEventListener('click', async () => {
+      try { await ensureLiveLink(true); setLaunchMsg('ok', 'New link made. Add it to your AI app again; the old link no longer works.'); } catch (err) { setLaunchMsg('err', err.message); }
     });
+
+    function updateLiveStatus() {
+      const el = $('liveStatus');
+      const app = state.liveApp;
+      if (app && Date.now() - app.t < 10 * 60e3) {
+        const mins = Math.max(0, Math.round((Date.now() - app.t) / 60e3));
+        el.className = 'live-status ok';
+        el.innerHTML = `<span class="status-dot ok"></span>${esc(app.client || 'Your AI app')} is connected (last used ${mins ? mins + ' min ago' : 'just now'}).`;
+        $('extAppsDot').hidden = false;
+      } else if (AI.isHosted() && liveLink.id) {
+        el.className = 'live-status';
+        el.innerHTML = '<span class="status-dot"></span>Waiting for your AI app. This page answers it while it stays open.';
+      } else el.innerHTML = '';
+    }
+    setInterval(() => { if ($('aiModal').classList.contains('open')) updateLiveStatus(); }, 5000);
 
     // Scale modal
     $('btnApplyScale').addEventListener('click', () => {

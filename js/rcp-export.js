@@ -453,13 +453,14 @@
 
   async function exportPng(opts) {
     const out = renderPlanToCanvas(opts);
+    if (opts.returnDataUrl) return out.toDataURL('image/png');
     const link = document.createElement('a');
     link.download = (opts.fileName || 'rcp-placed') + '.png';
     link.href = out.toDataURL('image/png');
     link.click();
   }
 
-  async function exportPdf({ sourcePdfBytes, pageIndex, baseCanvas, rooms, beds, fixtures, roomResults, specMode, ceilingMm, mmPerPx, showRooms, showBeds, showCoverage, showLegend, fileName }) {
+  async function exportPdf({ sourcePdfBytes, pageIndex, baseCanvas, rooms, beds, fixtures, roomResults, specMode, ceilingMm, mmPerPx, showRooms, showBeds, showCoverage, showLegend, fileName, returnBytes }) {
     if (!global.PDFLib) {
       throw new Error('pdf-lib is still loading or offline. Use Download PNG, or connect to internet for PDF export.');
     }
@@ -663,6 +664,7 @@
     }
 
     const pdfBytes = await pdfDoc.save();
+    if (returnBytes) return pdfBytes;
     const blob = new Blob([pdfBytes], { type: 'application/pdf' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');

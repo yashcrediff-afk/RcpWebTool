@@ -3,52 +3,87 @@
 
   const CrediffRcp = (global.CrediffRcp = global.CrediffRcp || {});
 
+  // ---------------------------------------------------------------------------------------------
+  // Providers. Cloud providers are called straight from the browser with the user's own key
+  // (works on the live site with no server time/size limits); the local server proxy is only a
+  // fallback, and is used for server-managed keys and for local Ollama / LM Studio.
+  // ---------------------------------------------------------------------------------------------
   const PROVIDERS = {
+    gemini: {
+      label: 'Google Gemini',
+      short: 'Gemini',
+      needsKey: true,
+      hasEndpoint: false,
+      cloud: true,
+      defaultEndpoint: 'https://generativelanguage.googleapis.com',
+      defaultModel: 'gemini-flash-latest',
+      keyUrl: 'https://aistudio.google.com/apikey',
+      keySite: 'Google AI Studio',
+      keyPattern: /^AIza[0-9A-Za-z_-]{30,}$/,
+      keyHint: 'Gemini keys start with "AIza".'
+    },
+    openai: {
+      label: 'OpenAI (ChatGPT models)',
+      short: 'OpenAI',
+      needsKey: true,
+      hasEndpoint: false,
+      cloud: true,
+      defaultEndpoint: 'https://api.openai.com',
+      defaultModel: 'gpt-4.1-mini',
+      keyUrl: 'https://platform.openai.com/api-keys',
+      keySite: 'OpenAI Platform',
+      keyPattern: /^sk-(?!ant-|or-)[A-Za-z0-9_-]{20,}$/,
+      keyHint: 'OpenAI keys start with "sk-".'
+    },
+    claude: {
+      label: 'Claude (Anthropic)',
+      short: 'Claude',
+      needsKey: true,
+      hasEndpoint: false,
+      cloud: true,
+      defaultEndpoint: 'https://api.anthropic.com',
+      defaultModel: 'claude-sonnet-4-5',
+      keyUrl: 'https://console.anthropic.com/settings/keys',
+      keySite: 'Anthropic Console',
+      keyPattern: /^sk-ant-[A-Za-z0-9_-]{20,}$/,
+      keyHint: 'Anthropic keys start with "sk-ant-".'
+    },
+    openrouter: {
+      label: 'OpenRouter',
+      short: 'OpenRouter',
+      needsKey: true,
+      hasEndpoint: false,
+      cloud: true,
+      defaultEndpoint: 'https://openrouter.ai',
+      defaultModel: 'google/gemini-2.5-flash',
+      keyUrl: 'https://openrouter.ai/keys',
+      keySite: 'OpenRouter',
+      keyPattern: /^sk-or-[A-Za-z0-9_-]{20,}$/,
+      keyHint: 'OpenRouter keys start with "sk-or-".'
+    },
     ollama: {
-      label: 'Ollama (Local PC — Free)',
+      label: 'Ollama (this PC)',
+      short: 'Ollama',
       needsKey: false,
       hasEndpoint: true,
+      cloud: false,
+      localOnly: true,
       defaultEndpoint: 'http://127.0.0.1:11434',
       defaultModel: 'llama3.2-vision'
     },
     lmstudio: {
-      label: 'LM Studio (Local PC)',
+      label: 'LM Studio (this PC)',
+      short: 'LM Studio',
       needsKey: false,
       hasEndpoint: true,
+      cloud: false,
+      localOnly: true,
       defaultEndpoint: 'http://127.0.0.1:1234',
       defaultModel: 'local-model'
-    },
-    openai: {
-      label: 'ChatGPT / OpenAI',
-      needsKey: true,
-      hasEndpoint: false,
-      defaultEndpoint: 'https://api.openai.com',
-      defaultModel: 'gpt-4.1-mini'
-    },
-    claude: {
-      label: 'Claude / Anthropic',
-      needsKey: true,
-      hasEndpoint: false,
-      defaultEndpoint: 'https://api.anthropic.com',
-      defaultModel: 'claude-sonnet-4-20250514'
-    },
-    gemini: {
-      label: 'Google Gemini',
-      needsKey: true,
-      hasEndpoint: false,
-      defaultEndpoint: 'https://generativelanguage.googleapis.com',
-      defaultModel: 'gemini-2.5-flash'
-    },
-    openrouter: {
-      label: 'OpenRouter',
-      needsKey: true,
-      hasEndpoint: false,
-      defaultEndpoint: 'https://openrouter.ai',
-      defaultModel: 'openai/gpt-4.1-mini'
     }
   };
 
-  const VISION_MODEL_HINTS = ['vision', 'vl', 'llava', 'minicpm', 'bakllava', 'moondream', 'gemma3', 'gemma4', 'qwen3', 'qwen2.5', 'gpt-4', 'gpt-5', 'claude', 'gemini', 'pixtral'];
+  const VISION_MODEL_HINTS = ['vision', 'vl', 'llava', 'minicpm', 'bakllava', 'moondream', 'gemma3', 'gemma4', 'qwen3', 'qwen2.5', 'gpt-4', 'gpt-5', 'claude', 'gemini', 'pixtral', 'llama4', 'mistral-small'];
 
   function isLikelyVisionModel(name) {
     const n = String(name || '').toLowerCase();
@@ -66,182 +101,458 @@
   function useServerKey(provider) { return !!(hostedMode && hostedProviders && hostedProviders[provider]); }
 
   function isLocalServerMode() {
-    return global.location && (global.location.protocol === 'http:' || global.location.protocol === 'https:');
+    return !!(global.location && (global.location.protocol === 'http:' || global.location.protocol === 'https:'));
   }
 
-  async function requestJson(url, { method = 'POST', headers = {}, body = undefined } = {}) {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    // Local vision models (Ollama / LM Studio) can need several minutes for a floor plan, especially on first load
-    const isLocalUrl = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(String(url));
-    const timeoutMs = isLocalUrl ? 600000 : 180000;
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-    try {
-      if (isLocalServerMode()) {
-        const proxyRes = await fetch('/api/ai/proxy', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url, method, headers, body }),
-          signal: controller ? controller.signal : undefined
-        });
-        const text = await proxyRes.text();
-        let json = null;
-        try { json = text ? JSON.parse(text) : {}; } catch { /* non-json */ }
-        if (!proxyRes.ok) {
-          throw new Error(json?.error?.message || json?.error || `HTTP ${proxyRes.status}: ${text.slice(0, 200)}`);
-        }
-        return json;
-      }
+  // Cloud provider + the user's own key: call the provider directly from the browser.
+  function goesDirect(provider) {
+    const meta = PROVIDERS[provider];
+    return !!(meta && meta.cloud && !useServerKey(provider));
+  }
 
-      const res = await fetch(url, {
-        method,
-        headers,
-        body: body != null && method !== 'GET' ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
-        signal: controller ? controller.signal : undefined
-      });
-      const text = await res.text();
-      let json = null;
-      try { json = text ? JSON.parse(text) : {}; } catch { /* non-json */ }
-      if (!res.ok) {
-        throw new Error(json?.error?.message || json?.error || `HTTP ${res.status}: ${text.slice(0, 200)}`);
+  function checkKeyFormat(provider, key) {
+    const meta = PROVIDERS[provider];
+    const k = String(key || '').trim();
+    if (!meta || !meta.needsKey) return { ok: true };
+    if (!k) return { ok: false, message: `Paste your ${meta.short} API key.` };
+    if (/\s/.test(k)) return { ok: false, message: 'The key contains spaces or line breaks. Copy it again.' };
+    if (meta.keyPattern && !meta.keyPattern.test(k)) {
+      // Wrong-provider keys are the most common mistake: say which provider the key belongs to
+      for (const [id, other] of Object.entries(PROVIDERS)) {
+        if (id !== provider && other.keyPattern && other.keyPattern.test(k)) {
+          const an = (w) => (/^[aeiou]/i.test(w) ? 'an ' : 'a ') + w;
+          return { ok: false, wrongProvider: id, message: `This looks like ${an(other.short)} key, not ${an(meta.short)} key.` };
+        }
       }
-      return json;
+      return { ok: false, message: `This does not look like a ${meta.short} key. ${meta.keyHint || ''}`.trim() };
+    }
+    return { ok: true };
+  }
+
+  class AiError extends Error {
+    constructor(message, info = {}) {
+      super(message);
+      this.name = 'AiError';
+      Object.assign(this, info);
+    }
+  }
+
+  const sleep = (ms, signal) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, ms);
+      if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new AiError('Stopped.', { aborted: true })); }, { once: true });
+    });
+
+  function extractErrorMessage(json, text) {
+    if (json) {
+      const e = json.error;
+      if (typeof e === 'string') return e;
+      if (e && typeof e === 'object') return e.message || e.status || JSON.stringify(e).slice(0, 300);
+      if (json.message) return String(json.message);
+    }
+    return String(text || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+  }
+
+  function retryDelayMs(json) {
+    try {
+      const details = (json && json.error && json.error.details) || [];
+      for (const d of details) {
+        const m = /^(\d+(?:\.\d+)?)s$/.exec(String(d.retryDelay || ''));
+        if (m) return Math.ceil(Number(m[1]) * 1000);
+      }
+    } catch { /* ignore */ }
+    return 0;
+  }
+
+  // Turns raw provider errors into one clear sentence a non-developer can act on
+  function friendlyError(provider, status, raw) {
+    const meta = PROVIDERS[provider] || { short: 'AI', label: 'AI service' };
+    const msg = String(raw || '');
+    const lower = msg.toLowerCase();
+    const tail = msg ? ` (${msg.slice(0, 160)})` : '';
+    if (/api key not valid|api_key_invalid|invalid api key|incorrect api key|invalid x-api-key|invalid_api_key|authentication_error|no auth credentials|user not found/i.test(msg) || status === 401) {
+      return { message: `The ${meta.short} API key was not accepted. Copy it again from ${meta.keySite || 'the provider'} and paste it here.`, kind: 'key' };
+    }
+    if (status === 403 || /permission_denied|permission denied|forbidden/i.test(msg)) {
+      if (/location|region|country/i.test(msg)) return { message: `${meta.short} is not available in your region for this key.${tail}`, kind: 'key' };
+      return { message: `This ${meta.short} key has no access to the API. Check the key's project / permissions.${tail}`, kind: 'key' };
+    }
+    if (provider === 'gemini' && (status === 429 || /resource_exhausted/i.test(msg)) && /quota/i.test(msg)) {
+      return /per day|daily|PerDay/i.test(msg)
+        ? { message: 'This Gemini key has reached its limit for today. Try again tomorrow, or turn on billing for the key in Google AI Studio.', kind: 'rate' }
+        : { message: 'Gemini usage limit reached. Wait a minute and try again.', kind: 'rate' };
+    }
+    if (status === 402 || /insufficient_quota|credit balance|billing|payment required|insufficient credits|exceeded your current quota/i.test(msg)) {
+      return { message: `Your ${meta.short} account has no API credit or billing. Add billing there, or use a key from another service.`, kind: 'billing' };
+    }
+    if (status === 429 || /resource_exhausted|rate limit|too many requests/i.test(lower)) {
+      return { message: `${meta.short} rate limit reached. Wait a minute and try again.`, kind: 'rate' };
+    }
+    if (status === 404 || /not[_ ]found|does not exist|model_not_found|unknown model|is not supported|no longer available|deprecated|invalid model/i.test(lower)) {
+      return { message: `The selected ${meta.short} model is not available for this key.${tail}`, kind: 'model' };
+    }
+    if (status === 413 || /too large|payload|request entity/i.test(lower)) {
+      return { message: 'The plan image is too large for the AI service. Zoom onto one plan and try again.', kind: 'size' };
+    }
+    if (status >= 500 || status === 529 || /overloaded|unavailable|internal error/i.test(lower)) {
+      return { message: `${meta.short} is busy right now. Try again in a moment.${tail}`, kind: 'busy' };
+    }
+    if (status === 400) return { message: `${meta.short} rejected the request${tail}`, kind: 'request' };
+    return { message: `${meta.short} error${status ? ' ' + status : ''}${tail}`, kind: 'other' };
+  }
+
+  async function rawFetch(url, { method = 'POST', headers = {}, body, signal, viaProxy }) {
+    const bodyStr = body != null && method !== 'GET' ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined;
+    if (viaProxy) {
+      const res = await fetch('/api/ai/proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, method, headers, body: bodyStr }),
+        signal
+      });
+      return { status: res.status, text: await res.text(), proxied: true };
+    }
+    const res = await fetch(url, { method, headers, body: bodyStr, signal, mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer' });
+    return { status: res.status, text: await res.text(), proxied: false };
+  }
+
+  // One HTTP call to a provider with: direct-or-proxy routing, timeout, cancel, retry on busy/rate limits,
+  // and readable errors. Throws AiError { status, kind, raw }.
+  async function requestJson(url, { method = 'POST', headers = {}, body = undefined, provider = '', signal = null } = {}) {
+    const isLocalUrl = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(String(url));
+    const timeoutMs = isLocalUrl ? 600000 : 240000;
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) throw new AiError('Stopped.', { aborted: true });
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+    const direct = provider ? goesDirect(provider) : false;
+    let viaProxy = !direct && isLocalServerMode();
+    try {
+      for (let attempt = 1; ; attempt++) {
+        let r;
+        try {
+          r = await rawFetch(url, { method, headers, body, signal: controller.signal, viaProxy });
+        } catch (err) {
+          if (controller.signal.aborted) throw err;
+          // Browser could not reach the provider (firewall, extension, CORS): try the RCP server instead
+          if (!viaProxy && isLocalServerMode()) { viaProxy = true; continue; }
+          const meta = PROVIDERS[provider] || { short: 'the AI service' };
+          throw new AiError(`Could not reach ${meta.short}. Check your internet connection, VPN or firewall and try again.`, { kind: 'network', raw: err && err.message });
+        }
+        let json = null;
+        try { json = r.text ? JSON.parse(r.text) : {}; } catch { /* not JSON */ }
+        if (r.status >= 200 && r.status < 300) return json || {};
+
+        const raw = extractErrorMessage(json, r.text);
+        // Busy / overloaded: back off and retry (twice)
+        if ((r.status === 503 || r.status === 529 || r.status === 500 || r.status === 502 || r.status === 504) && attempt <= 2) {
+          await sleep(attempt * 2500, controller.signal);
+          continue;
+        }
+        // Rate limit with a short server-given wait: wait once
+        if (r.status === 429 && attempt === 1) {
+          const wait = retryDelayMs(json) || 6000;
+          if (wait <= 35000 && !/quota.*(day|daily)|per day|billing|insufficient_quota/i.test(raw)) {
+            await sleep(wait + 500, controller.signal);
+            continue;
+          }
+        }
+        const f = friendlyError(provider, r.status, raw);
+        throw new AiError(f.message, { status: r.status, kind: f.kind, raw });
+      }
     } catch (err) {
-      if (err && err.name === 'AbortError') {
-        throw new Error(`AI request timed out after ${Math.round(timeoutMs / 1000)}s.${isLocalUrl ? ' The local model is still too slow: use a smaller/faster vision model, or draw rooms manually.' : ''}`);
+      if (err && (err.name === 'AbortError' || err.aborted)) {
+        if (timedOut) {
+          throw new AiError(`The AI did not answer within ${Math.round(timeoutMs / 1000)}s.${isLocalUrl ? ' The local model is too slow: use a smaller vision model, or a cloud AI service.' : ' Try again, or zoom onto one plan to make the job smaller.'}`, { kind: 'timeout' });
+        }
+        throw new AiError('Stopped.', { aborted: true });
       }
       throw err;
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
     }
   }
 
   function cleanEndpoint(cfg) {
     const def = PROVIDERS[cfg.provider]?.defaultEndpoint || '';
-    return String(cfg.endpoint || def).trim().replace(/\/+$/, '');
+    const ep = PROVIDERS[cfg.provider]?.hasEndpoint ? cfg.endpoint || def : def;
+    return String(ep).trim().replace(/\/+$/, '');
   }
 
-  async function listModels(cfg) {
+  function keyFor(cfg) {
+    return useServerKey(cfg.provider) ? 'server-managed' : String(cfg.apiKey || '').trim();
+  }
+
+  // Gemini: key in a header for direct calls (stays out of URLs); in the query for the server proxy
+  function geminiAuth(cfg, url) {
+    const key = keyFor(cfg);
+    if (goesDirect('gemini')) return { url, headers: { 'x-goog-api-key': key } };
+    return { url: url + (url.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(key), headers: {} };
+  }
+
+  async function listModels(cfg, signal = null) {
     const provider = cfg.provider;
     const base = cleanEndpoint(cfg);
-    const apiKey = useServerKey(provider) ? 'server-managed' : (cfg.apiKey || '').trim();
+    const apiKey = keyFor(cfg);
+    const opts = { method: 'GET', provider, signal };
 
     let list = [];
     if (provider === 'ollama') {
-      const data = await requestJson(`${base}/api/tags`, { method: 'GET' });
+      const data = await requestJson(`${base}/api/tags`, opts);
       list = (data.models || []).map((m) => m.name).filter(Boolean);
     } else if (provider === 'lmstudio') {
-      const data = await requestJson(`${base}/v1/models`, { method: 'GET' });
+      const data = await requestJson(`${base}/v1/models`, opts);
       list = (data.data || []).map((m) => m.id).filter(Boolean);
     } else if (provider === 'gemini') {
-      if (!apiKey) throw new Error('API key required to list Gemini models.');
-      const data = await requestJson(`${base}/v1beta/models?key=${encodeURIComponent(apiKey)}`, { method: 'GET' });
+      if (!apiKey) throw new AiError('Paste your Gemini API key first.', { kind: 'key' });
+      const a = geminiAuth(cfg, `${base}/v1beta/models?pageSize=1000`);
+      const data = await requestJson(a.url, { ...opts, headers: a.headers });
       list = (data.models || [])
         .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
         .map((m) => (m.name || '').replace(/^models\//, ''))
         .filter(Boolean);
     } else if (provider === 'claude') {
-      if (!apiKey) throw new Error('API key required to list Claude models.');
-      const data = await requestJson(`${base}/v1/models`, {
-        method: 'GET',
-        headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+      if (!apiKey) throw new AiError('Paste your Anthropic API key first.', { kind: 'key' });
+      const data = await requestJson(`${base}/v1/models?limit=100`, {
+        ...opts,
+        headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }
       });
       list = (data.data || []).map((m) => m.id).filter(Boolean);
     } else if (provider === 'openrouter') {
-      const data = await requestJson(`${base}/api/v1/models`, {
-        method: 'GET',
-        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {}
-      });
-      list = (data.data || []).map((m) => m.id).filter(Boolean).slice(0, 80);
+      const data = await requestJson(`${base}/api/v1/models`, { ...opts, headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} });
+      list = (data.data || [])
+        .filter((m) => !m.architecture || !Array.isArray(m.architecture.input_modalities) || m.architecture.input_modalities.includes('image'))
+        .map((m) => m.id)
+        .filter(Boolean);
     } else {
-      if (!apiKey) throw new Error('API key required to list OpenAI models.');
-      const data = await requestJson(`${base}/v1/models`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${apiKey}` }
-      });
+      if (!apiKey) throw new AiError('Paste your OpenAI API key first.', { kind: 'key' });
+      const data = await requestJson(`${base}/v1/models`, { ...opts, headers: { Authorization: `Bearer ${apiKey}` } });
       list = (data.data || []).map((m) => m.id).filter(Boolean);
     }
 
-    // Put likely vision models first so user never picks a text-only model by mistake
-    return list.sort((a, b) => {
-      const va = isLikelyVisionModel(a) ? 0 : 1;
-      const vb = isLikelyVisionModel(b) ? 0 : 1;
-      return va - vb || a.localeCompare(b);
-    });
+    // Put the models best suited to reading plans first
+    return list.sort((a, b) => modelScore(provider, b) - modelScore(provider, a) || a.localeCompare(b));
   }
 
-  async function sendVisionOrText(cfg, promptText, dataUrlOrNull) {
+  // ---------- picking a good vision model automatically (no model IDs for the user to know) ----------
+  function versionOf(name) {
+    // "gemini-2.5-flash" -> 2.5, "claude-sonnet-4-5-20250929" -> 4.5, "claude-3-7-sonnet" -> 3.7, "gpt-4.1-mini" -> 4.1, "gpt-4o" -> 4.05
+    const n = String(name).toLowerCase().replace(/-\d{8}$/, '').replace(/-\d{4}-\d{2}-\d{2}$/, '');
+    let m = /(?:^|[-/])(\d+)(?:[.-](\d{1,2}))?(?=[-a-z]|$)/.exec(n.replace(/^[a-z-]*\//, ''));
+    if (!m) return 0;
+    let v = Number(m[1]) + (m[2] ? Number(m[2]) / 10 : 0);
+    if (/gpt-4o/.test(n)) v = 4.05;
+    return v;
+  }
+
+  function modelScore(provider, name) {
+    const n = String(name || '').toLowerCase();
+    let s = 0;
+    const dated = /-\d{8}$|-\d{4}-\d{2}-\d{2}$|-\d{3,4}$/.test(n) ? -0.5 : 0;
+    const preview = /preview|exp|experimental/.test(n) ? -6 : 0;
+    if (provider === 'gemini' || (provider === 'openrouter' && n.startsWith('google/gemini'))) {
+      if (!/gemini/.test(n) || /tts|image|embedding|aqa|live|audio|learnlm|robotics|computer-use|native|thinking-exp/.test(n)) return -100;
+      if (/flash-latest$/.test(n)) return 1000;
+      if (/flash-lite/.test(n)) s += 10;
+      else if (/flash/.test(n)) s += 40;
+      else if (/pro/.test(n)) s += 25;
+      s += versionOf(n) * 10 + dated + preview;
+      return provider === 'openrouter' ? s + 50 : s;
+    }
+    if (provider === 'claude' || (provider === 'openrouter' && n.startsWith('anthropic/'))) {
+      if (!/claude/.test(n)) return -100;
+      if (/sonnet/.test(n)) s += 40;
+      else if (/opus/.test(n)) s += 25;
+      else if (/haiku/.test(n)) s += 15;
+      s += versionOf(n) * 10 + dated;
+      return provider === 'openrouter' ? s : s;
+    }
+    if (provider === 'openai' || (provider === 'openrouter' && n.startsWith('openai/'))) {
+      const id = n.replace(/^openai\//, '');
+      if (!/^(gpt-(4o|4\.1|5)|o[34])/.test(id) || /audio|realtime|search|transcribe|tts|image|codex|instruct|chat-latest|oss|-pro/.test(id)) return -100;
+      if (/nano/.test(id)) s += 5;
+      else if (/mini/.test(id)) s += 40;
+      else s += 30;
+      if (/^o[34]/.test(id)) s -= 15;
+      s += versionOf(id) * 10 + dated + preview;
+      return provider === 'openrouter' ? s - 5 : s;
+    }
+    if (provider === 'ollama' || provider === 'lmstudio') return isLikelyVisionModel(n) ? 10 : 0;
+    return 0;
+  }
+
+  function pickBestModel(provider, models, exclude = []) {
+    const pool = (models || []).filter((m) => m && !exclude.includes(m));
+    if (!pool.length) return '';
+    const best = pool.slice().sort((a, b) => modelScore(provider, b) - modelScore(provider, a))[0];
+    return modelScore(provider, best) > -100 ? best : '';
+  }
+
+  // Checks the key with a free call (model list) and chooses the model to use. Returns { model, models }.
+  async function verifyConnection(cfg, signal = null) {
+    const fmt = checkKeyFormat(cfg.provider, keyFor(cfg) === 'server-managed' ? '' : cfg.apiKey);
+    // Unknown key formats are still tried (providers change formats); empty, broken or wrong-provider keys are not
+    const hardFail = !fmt.ok && (fmt.wrongProvider || !String(cfg.apiKey || '').trim() || /\s/.test(String(cfg.apiKey || '').trim()));
+    if (PROVIDERS[cfg.provider]?.needsKey && !useServerKey(cfg.provider) && hardFail) throw new AiError(fmt.message, { kind: 'key', wrongProvider: fmt.wrongProvider });
+    if (cfg.provider === 'openrouter') {
+      // The OpenRouter model list is public, so check the key itself
+      try {
+        await requestJson(`${cleanEndpoint(cfg)}/api/v1/key`, { method: 'GET', provider: 'openrouter', signal, headers: { Authorization: `Bearer ${keyFor(cfg)}` } });
+      } catch (err) {
+        if (err.status === 404) await requestJson(`${cleanEndpoint(cfg)}/api/v1/auth/key`, { method: 'GET', provider: 'openrouter', signal, headers: { Authorization: `Bearer ${keyFor(cfg)}` } });
+        else throw err;
+      }
+    }
+    const models = await listModels(cfg, signal);
+    const meta = PROVIDERS[cfg.provider] || {};
+    let model = String(cfg.model || '').trim();
+    if (!meta.cloud) {
+      if (models.length === 0) throw new AiError(`${meta.short} is running but has no models. Download a vision model first.`, { kind: 'model' });
+      if (!models.includes(model) || !isLikelyVisionModel(model)) model = models.find((m) => isLikelyVisionModel(m)) || models[0];
+    } else if (!(cfg.modelPinned && models.includes(model))) {
+      model = pickBestModel(cfg.provider, models) || model || meta.defaultModel || '';
+    }
+    return { model, models };
+  }
+
+  function dataUrlParts(dataUrl) {
+    const m = /^data:([^;,]+);base64,(.*)$/s.exec(String(dataUrl || ''));
+    return m ? { mime: m[1], b64: m[2] } : { mime: 'image/png', b64: String(dataUrl || '').split(',')[1] || '' };
+  }
+
+  const NO_TEMPERATURE = /^(openai\/)?(gpt-5|o\d)/i;
+
+  async function sendOnce(cfg, promptText, dataUrlOrNull, model, opts) {
     const provider = cfg.provider;
     const base = cleanEndpoint(cfg);
-    const apiKey = useServerKey(provider) ? 'server-managed' : (cfg.apiKey || '').trim();
-    const model = (cfg.model || '').trim() || PROVIDERS[provider]?.defaultModel || '';
-
-    if (PROVIDERS[provider]?.needsKey && !apiKey) {
-      throw new Error(`Please enter an API key for ${PROVIDERS[provider].label}.`);
-    }
-    if (!model) throw new Error('Please choose or enter a vision model ID.');
+    const apiKey = keyFor(cfg);
+    const wantsJson = /JSON/.test(promptText);
+    const img = dataUrlOrNull ? dataUrlParts(dataUrlOrNull) : null;
+    const { signal, drop = {} } = opts;
 
     if (provider === 'gemini') {
       const parts = [{ text: promptText }];
-      if (dataUrlOrNull) {
-        parts.push({ inline_data: { mime_type: 'image/png', data: dataUrlOrNull.split(',')[1] } });
+      if (img) parts.push({ inline_data: { mime_type: img.mime, data: img.b64 } });
+      const genCfg = { temperature: 0.1, maxOutputTokens: 32768 };
+      if (wantsJson && !drop.json) genCfg.responseMimeType = 'application/json';
+      if (drop.temperature) delete genCfg.temperature;
+      const a = geminiAuth(cfg, `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`);
+      const data = await requestJson(a.url, {
+        method: 'POST',
+        provider,
+        signal,
+        headers: { 'Content-Type': 'application/json', ...a.headers },
+        body: { contents: [{ role: 'user', parts }], generationConfig: genCfg }
+      });
+      const cand = data.candidates && data.candidates[0];
+      const text = cand?.content?.parts?.filter((p) => !p.thought).map((p) => p.text || '').join('') || '';
+      if (!text) {
+        const block = data.promptFeedback?.blockReason || cand?.finishReason;
+        if (block === 'MAX_TOKENS') throw new AiError('Gemini ran out of output space on this sheet. Zoom onto one plan and try again.', { kind: 'size' });
+        if (block) throw new AiError(`Gemini returned no answer (${block}). Try again or zoom onto one plan.`, { kind: 'empty' });
       }
-      const genCfg = { temperature: 0.1, maxOutputTokens: 8192 };
-      if (promptText.includes('JSON')) genCfg.responseMimeType = 'application/json';
-      const data = await requestJson(
-        `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: { contents: [{ parts }], generationConfig: genCfg }
-        }
-      );
-      return data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+      return text;
     }
 
     if (provider === 'claude') {
       const content = [];
-      if (dataUrlOrNull) {
-        content.push({
-          type: 'image',
-          source: { type: 'base64', media_type: 'image/png', data: dataUrlOrNull.split(',')[1] }
-        });
-      }
+      if (img) content.push({ type: 'image', source: { type: 'base64', media_type: img.mime, data: img.b64 } });
       content.push({ type: 'text', text: promptText });
+      const body = { model, max_tokens: 16000, messages: [{ role: 'user', content }] };
+      if (!drop.temperature) body.temperature = 0.1;
       const data = await requestJson(`${base}/v1/messages`, {
         method: 'POST',
+        provider,
+        signal,
         headers: {
           'Content-Type': 'application/json',
           'x-api-key': apiKey,
           'anthropic-version': '2023-06-01',
           'anthropic-dangerous-direct-browser-access': 'true'
         },
-        body: { model, max_tokens: 4096, temperature: 0.1, messages: [{ role: 'user', content }] }
+        body
       });
+      if (data.stop_reason === 'max_tokens' && !(data.content || []).some((c) => c.text && c.text.includes('}'))) {
+        throw new AiError('Claude ran out of output space on this sheet. Zoom onto one plan and try again.', { kind: 'size' });
+      }
       return (data.content || []).map((c) => c.text || '').join('');
     }
 
+    const local = provider === 'ollama' || provider === 'lmstudio';
     const chatUrl = provider === 'openrouter' ? `${base}/api/v1/chat/completions` : `${base}/v1/chat/completions`;
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-    const content = dataUrlOrNull
+    const content = img
       ? [
           { type: 'text', text: promptText },
           { type: 'image_url', image_url: { url: dataUrlOrNull, detail: 'high' } }
         ]
       : promptText;
-
-    const data = await requestJson(chatUrl, {
-      method: 'POST',
-      headers,
-      body: { model, temperature: 0.1, messages: [{ role: 'user', content }] }
-    });
-    return data.choices?.[0]?.message?.content || '';
+    const body = { model, messages: [{ role: 'user', content }] };
+    const reasoning = NO_TEMPERATURE.test(model);
+    if (!drop.temperature && !reasoning) body.temperature = 0.1;
+    if (!local) {
+      if (provider === 'openai') body.max_completion_tokens = 16000;
+      else body.max_tokens = 16000;
+      if (reasoning && !drop.reasoning) body.reasoning_effort = 'low';
+      if (provider === 'openai' && wantsJson && !drop.json) body.response_format = { type: 'json_object' };
+    }
+    const data = await requestJson(chatUrl, { method: 'POST', provider, signal, headers, body });
+    const msg = data.choices?.[0]?.message;
+    let text = msg?.content || '';
+    if (Array.isArray(text)) text = text.map((p) => p.text || '').join('');
+    if (!text && msg?.refusal) throw new AiError(`The model refused: ${msg.refusal}`, { kind: 'empty' });
+    if (!text && data.choices?.[0]?.finish_reason === 'length') throw new AiError('The model ran out of output space on this sheet. Zoom onto one plan and try again.', { kind: 'size' });
+    return text;
   }
 
-  async function testConnection(cfg) {
-    const reply = await sendVisionOrText(cfg, 'Reply with OK only.', null);
-    if (!reply) throw new Error('Empty reply from provider.');
+  // Sends a prompt (+ optional plan image). Self-heals the common failures: an unsupported parameter
+  // (temperature / JSON mode / reasoning) is dropped and retried; a retired or missing model is replaced
+  // by the best available model for this key (reported through cfg.onModelChange).
+  async function sendVisionOrText(cfg, promptText, dataUrlOrNull, options = {}) {
+    const provider = cfg.provider;
+    const meta = PROVIDERS[provider];
+    if (!meta) throw new AiError('Choose an AI service first.', { kind: 'key' });
+    const apiKey = keyFor(cfg);
+    if (meta.needsKey && !apiKey) throw new AiError(`Paste your ${meta.short} API key first.`, { kind: 'key' });
+    let model = String(cfg.model || '').trim() || meta.defaultModel || '';
+    const drop = {};
+    const triedModels = [];
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        return await sendOnce(cfg, promptText, dataUrlOrNull, model, { signal: options.signal, drop });
+      } catch (err) {
+        if (err.aborted) throw err;
+        const raw = String(err.raw || err.message || '');
+        if (err.status === 400 || err.kind === 'request') {
+          if (/temperature/i.test(raw) && !drop.temperature) { drop.temperature = true; continue; }
+          if (/reasoning/i.test(raw) && !drop.reasoning) { drop.reasoning = true; continue; }
+          if (/response_format|json mode|responseMimeType|response_mime_type|json_object/i.test(raw) && !drop.json) { drop.json = true; continue; }
+        }
+        if (err.kind === 'model' || (err.status === 400 && /model/i.test(raw) && /not|invalid|unsupported|support/i.test(raw))) {
+          triedModels.push(model);
+          let next = '';
+          try { next = pickBestModel(provider, await listModels(cfg, options.signal), triedModels); } catch { /* keep error */ }
+          if (next) {
+            model = next;
+            if (typeof cfg.onModelChange === 'function') cfg.onModelChange(next);
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
+    throw new AiError('The AI service kept rejecting the request. Try another provider.', { kind: 'other' });
+  }
+
+  async function testConnection(cfg, signal = null) {
+    const reply = await sendVisionOrText(cfg, 'Reply with OK only.', null, { signal });
+    if (!reply) throw new AiError('The AI answered with an empty reply.', { kind: 'empty' });
     return reply.trim();
   }
 
@@ -697,7 +1008,7 @@
   }
 
   // Trim blank outer sheet margins (> 10% uniform border) and auto-invert dark CAD screenshots for crisp Vision AI precision
-  function prepareCanvasForAi(canvas, maxDim = 1800, cropMargins = false, drawGrid = true) {
+  function prepareCanvasForAi(canvas, maxDim = 1800, cropMargins = false, drawGrid = true, maxBytes = 0) {
     let sx = 0, sy = 0, sw = canvas.width || 1, sh = canvas.height || 1;
     let isDarkCad = false;
     let cadBg = 35;
@@ -820,7 +1131,27 @@
 
     if (drawGrid) drawNormalizedGrid(ctx, tmp.width, tmp.height);
 
-    return { dataUrl: tmp.toDataURL('image/png'), cropBox };
+    return { dataUrl: encodeForAi(tmp, maxBytes), cropBox, width: tmp.width, height: tmp.height };
+  }
+
+  // PNG keeps thin CAD lines sharp. Very dense sheets can exceed provider image limits (Claude 5 MB,
+  // hosted proxy 4.5 MB), so fall back to a high-quality JPEG, then to a smaller size.
+  const DEFAULT_MAX_IMAGE_BYTES = 3.4 * 1024 * 1024;
+  function encodeForAi(canvas, limit) {
+    const MAX_IMAGE_BYTES = limit > 0 ? limit : DEFAULT_MAX_IMAGE_BYTES;
+    const bytesOf = (url) => Math.floor((url.length - url.indexOf(',') - 1) * 0.75);
+    let url = canvas.toDataURL('image/png');
+    if (bytesOf(url) <= MAX_IMAGE_BYTES) return url;
+    url = canvas.toDataURL('image/jpeg', 0.92);
+    if (bytesOf(url) <= MAX_IMAGE_BYTES) return url;
+    const small = document.createElement('canvas');
+    const k = Math.sqrt(MAX_IMAGE_BYTES / bytesOf(url)) * 0.9;
+    small.width = Math.max(1, Math.round(canvas.width * k));
+    small.height = Math.max(1, Math.round(canvas.height * k));
+    const sctx = small.getContext('2d');
+    sctx.imageSmoothingQuality = 'high';
+    sctx.drawImage(canvas, 0, 0, small.width, small.height);
+    return small.toDataURL('image/jpeg', 0.9);
   }
 
   function unmapResultFromCrop(result, cropBox) {
@@ -857,9 +1188,12 @@
   }
 
   async function detectFloorPlan(cfg, canvas, roomTypes, options = {}) {
+    const progress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
     const isLocal = cfg.provider === 'ollama' || cfg.provider === 'lmstudio';
     const maxDim = isLocal ? 1600 : 2400;
-    const { dataUrl, cropBox } = prepareCanvasForAi(canvas, maxDim, true);
+    progress('prepare');
+    const { dataUrl, cropBox, width, height } = prepareCanvasForAi(canvas, maxDim, true);
+    setLastImageSize(width, height);
     const rawHints = options.pdfTextHints || [];
     const croppedHints = rawHints
       .map((t) => ({
@@ -869,13 +1203,29 @@
       }))
       .filter((t) => t.x >= 0 && t.x <= 1 && t.y >= 0 && t.y <= 1);
     const prompt = buildFloorPlanPrompt(roomTypes, options.specMode || 'standard', croppedHints);
-    const rawText = await sendVisionOrText(cfg, prompt, dataUrl);
-    const parsed = parseJsonBlock(rawText);
+    progress('send');
+    let rawText = await sendVisionOrText(cfg, prompt, dataUrl, { signal: options.signal });
+    progress('read');
+    let parsed;
+    try {
+      parsed = parseJsonBlock(rawText);
+    } catch (firstErr) {
+      // One automatic repair round: ask the same model to return only valid JSON
+      progress('repair');
+      rawText = await sendVisionOrText(
+        cfg,
+        'Your previous answer was not valid JSON. Return ONLY the corrected JSON object (no markdown, no prose) for this answer:\n' + String(rawText || '').slice(0, 60000),
+        null,
+        { signal: options.signal }
+      );
+      parsed = parseJsonBlock(rawText);
+    }
     const sanitized = sanitizeFloorPlanResult(parsed, roomTypes, croppedHints);
     const result = unmapResultFromCrop(sanitized, cropBox);
     if (!result.rooms || result.rooms.length === 0) {
-      throw new Error('AI did not detect any rooms on this plan. Try another vision model (e.g. gemini-2.5-flash or gpt-4.1-mini) or mark rooms with Draw Room.');
+      throw new AiError('The AI did not find any rooms on this plan. Zoom onto one floor plan and try again, or draw rooms with Draw Room.', { kind: 'empty' });
     }
+    progress('done');
     return result;
   }
 
@@ -978,6 +1328,14 @@
 
   CrediffRcp.AI = {
     PROVIDERS,
+    AiError,
+    checkKeyFormat,
+    verifyConnection,
+    pickBestModel,
+    modelScore,
+    goesDirect,
+    useServerKey,
+    sendVisionOrText,
     isLikelyVisionModel,
     listModels,
     testConnection,

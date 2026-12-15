@@ -7,10 +7,10 @@ const zlib = require('zlib');
 
 const ROOT = __dirname;
 const OUT = path.join(ROOT, 'Crediff-RCP.mcpb');
-const VERSION = '1.1.0';
+const VERSION = '1.3.0';
 
 const FILES = [
-  'mcp-server.js', 'server.js', 'index.html', 'login.html', 'styles.css',
+  'mcp-server.js', 'mcp-tools.js', 'server.js', 'index.html', 'login.html', 'styles.css',
   'js/app.js', 'js/login.js', 'js/rcp-ai.js', 'js/rcp-export.js', 'js/rcp-planner.js', 'js/rcp-rules.js',
   'vendor/pdf.min.js', 'vendor/pdf.worker.min.js', 'vendor/pdf-lib.min.js',
   'vendor/LICENSE-pdfjs.txt', 'vendor/LICENSE-pdf-lib.txt'
@@ -37,6 +37,7 @@ const manifest = {
     { name: 'rcp_get_plan', description: 'Get the plan open in the RCP Web Tool as an image plus the allowed room types.' },
     { name: 'rcp_place_rooms', description: 'Send traced rooms; the tool places all RCP elements and returns counts, issues and a preview.' },
     { name: 'rcp_get_status', description: 'Show the current RCP result with a preview.' },
+    { name: 'rcp_export', description: 'Save the placed RCP as a marked-up PDF or PNG file on this PC.' },
     { name: 'rcp_clear', description: 'Remove all rooms and fittings from the tool.' }
   ],
   keywords: ['rcp', 'reflected ceiling plan', 'mep', 'crediff'],
