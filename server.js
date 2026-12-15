@@ -12,10 +12,16 @@ const crypto = require('crypto');
 const PORT = Number(process.env.PORT) || 4173;
 const ROOT = __dirname;
 
-// ---------- Mode: "local" (your PC, 127.0.0.1) or "hosted" (team website behind HTTPS) ----------
-const HOSTED = String(process.env.RCP_MODE || 'local').toLowerCase() === 'hosted';
+// ---------- Mode: "local" (your PC, 127.0.0.1) or "hosted" (team website behind HTTPS / Vercel) ----------
+const IS_VERCEL = process.env.VERCEL === '1' || !!process.env.VERCEL_URL;
+const HOSTED = IS_VERCEL || String(process.env.RCP_MODE || 'local').toLowerCase() === 'hosted';
 const HOST = process.env.HOST || (HOSTED ? '0.0.0.0' : '127.0.0.1');
-const PUBLIC_ORIGIN = String(process.env.RCP_PUBLIC_ORIGIN || '').replace(/\/+$/, ''); // e.g. https://rcp.example.com
+const VERCEL_ORIGIN = process.env.VERCEL_PROJECT_PRODUCTION_URL
+  ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+  : process.env.VERCEL_URL
+    ? `https://${process.env.VERCEL_URL}`
+    : '';
+const PUBLIC_ORIGIN = String(process.env.RCP_PUBLIC_ORIGIN || VERCEL_ORIGIN).replace(/\/+$/, ''); // e.g. https://rcp.example.com
 const SESSION_SECRET = String(process.env.RCP_SESSION_SECRET || '');
 const SESSION_HOURS = Number(process.env.RCP_SESSION_HOURS) || 8;
 const AI_RATE_PER_10MIN = Number(process.env.RCP_AI_RATE) || 40;
@@ -33,14 +39,16 @@ for (const part of String(process.env.RCP_USERS || '').split(/[;\n]+/)) {
   const i = part.indexOf('=');
   if (i > 0) USERS.set(part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim());
 }
+let hostedConfigError = '';
 if (HOSTED) {
   const problems = [];
   if (!/^https:\/\//.test(PUBLIC_ORIGIN) && !/^http:\/\/localhost/.test(PUBLIC_ORIGIN)) problems.push('RCP_PUBLIC_ORIGIN must be your https:// address');
   if (SESSION_SECRET.length < 32) problems.push('RCP_SESSION_SECRET must be at least 32 characters');
   if (USERS.size === 0) problems.push('RCP_USERS is empty (run: node make-user.js)');
   if (problems.length) {
-    console.error('Hosted mode is not configured:\n - ' + problems.join('\n - '));
-    process.exit(1);
+    hostedConfigError = 'Hosted mode is not configured:\n - ' + problems.join('\n - ');
+    console.error(hostedConfigError);
+    if (require.main === module) process.exit(1);
   }
 }
 
@@ -95,8 +103,8 @@ function rateAdd(key) {
 }
 setInterval(() => { const now = Date.now(); for (const [k, v] of hits) if (v.every((t) => now - t > 3600e3)) hits.delete(k); }, 600e3).unref();
 function clientIp(req) {
-  if (process.env.RCP_TRUST_PROXY === '1') return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
-  return req.socket.remoteAddress;
+  if (process.env.RCP_TRUST_PROXY === '1' || IS_VERCEL) return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
+  return req.socket?.remoteAddress || 'unknown';
 }
 
 const MIME_TYPES = {
@@ -365,6 +373,14 @@ if ($focused) {
 }
 
 function readJsonBody(req) {
+  if (req.body !== undefined) {
+    if (typeof req.body === 'string') return Promise.resolve(req.body ? JSON.parse(req.body) : {});
+    if (Buffer.isBuffer(req.body)) {
+      const txt = req.body.toString('utf8');
+      return Promise.resolve(txt ? JSON.parse(txt) : {});
+    }
+    if (typeof req.body === 'object' && req.body !== null) return Promise.resolve(req.body);
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -529,10 +545,16 @@ async function handleBridge(req, res, rawUrl) {
 // ---------- Local-only security guard ----------
 // The server listens on 127.0.0.1 only. These checks also stop other websites you visit from talking to it
 // (cross-site requests and DNS rebinding): the Host and Origin must be this app, and writes must be JSON.
+const HOSTED_ORIGINS = [
+  PUBLIC_ORIGIN,
+  process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+  process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : '',
+  process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : ''
+].map((s) => String(s || '').replace(/\/+$/, '')).filter(Boolean);
 const ALLOWED_HOSTS = new Set(
-  HOSTED ? [new URL(PUBLIC_ORIGIN).host.toLowerCase()] : [`127.0.0.1:${PORT}`, `localhost:${PORT}`]
+  HOSTED ? HOSTED_ORIGINS.map((o) => { try { return new URL(o).host.toLowerCase(); } catch { return ''; } }).filter(Boolean) : [`127.0.0.1:${PORT}`, `localhost:${PORT}`]
 );
-const ALLOWED_ORIGINS = new Set(HOSTED ? [PUBLIC_ORIGIN] : [`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
+const ALLOWED_ORIGINS = new Set(HOSTED ? HOSTED_ORIGINS : [`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
 const STATIC_ALLOW = /^(index\.html|login\.html|styles\.css|js\/[A-Za-z0-9_.-]+\.js|vendor\/[A-Za-z0-9_.-]+\.js)$/;
 const PUBLIC_STATIC = /^(login\.html|styles\.css|js\/login\.js)$/;
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -550,7 +572,8 @@ function guardRequest(req, res) {
     res.end(JSON.stringify({ error: msg }));
     return false;
   };
-  if (!ALLOWED_HOSTS.has(String(req.headers.host || '').toLowerCase())) return deny('Blocked: unexpected Host header.');
+  const hostHdr = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  if (!ALLOWED_HOSTS.has(hostHdr)) return deny('Blocked: unexpected Host header.');
   const origin = req.headers.origin;
   if (origin && !ALLOWED_ORIGINS.has(origin)) return deny('Blocked: request from another website.');
   const site = req.headers['sec-fetch-site'];
@@ -658,8 +681,22 @@ function forwardRequestOnce(targetUrl, method, headers, bodyStr) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+async function requestHandler(req, res) {
   const rawUrl = (req.url || '/').split('?')[0];
+  if (rawUrl === '/healthz') {
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (rawUrl === '/favicon.ico') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  if (hostedConfigError) {
+    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(hostedConfigError);
+    return;
+  }
   if (!guardRequest(req, res)) return;
 
   // ----- hosted mode: login, sessions, no local-machine features -----
@@ -814,7 +851,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-store, must-revalidate' });
     res.end(data);
   });
-});
+}
 
 function localRequest(method, urlPath, timeoutMs) {
   return new Promise((resolve) => {
@@ -834,43 +871,48 @@ function localRequest(method, urlPath, timeoutMs) {
   });
 }
 
-let retriedPort = false;
-server.on('error', async (err) => {
-  if (err.code === 'EADDRINUSE' && !HOSTED) {
-    const other = await localRequest('GET', '/api/health', 1500);
-    if (other && other.ok && other.stale === false) {
-      // A copy with the current code is already serving: leave it running, nothing to do
-      console.log(`Crediff RCP Web Tool is already running at http://127.0.0.1:${PORT}`);
+if (require.main === module) {
+  const server = http.createServer(requestHandler);
+  let retriedPort = false;
+  server.on('error', async (err) => {
+    if (err.code === 'EADDRINUSE' && !HOSTED) {
+      const other = await localRequest('GET', '/api/health', 1500);
+      if (other && other.ok && other.stale === false) {
+        // A copy with the current code is already serving: leave it running, nothing to do
+        console.log(`Crediff RCP Web Tool is already running at http://127.0.0.1:${PORT}`);
+        process.exit(3);
+      }
+      if (!retriedPort) {
+        retriedPort = true; // an older copy: ask it to stop, then take over the port
+        await localRequest('POST', '/api/shutdown', 1500);
+        setTimeout(() => server.listen(PORT, HOST), 1500);
+        return;
+      }
+      console.log(`Port ${PORT} is used by another program. Close it and run Start-RcpWebTool.bat again.`);
       process.exit(3);
     }
-    if (!retriedPort) {
-      retriedPort = true; // an older copy: ask it to stop, then take over the port
-      await localRequest('POST', '/api/shutdown', 1500);
-      setTimeout(() => server.listen(PORT, HOST), 1500);
-      return;
-    }
-    console.log(`Port ${PORT} is used by another program. Close it and run Start-RcpWebTool.bat again.`);
-    process.exit(3);
-  }
-  console.error(err);
-  process.exit(1);
-});
+    console.error(err);
+    process.exit(1);
+  });
 
-if (SUPERVISED && !HOSTED) {
-  // Updated code on disk: exit so Start-RcpWebTool.bat starts the new version a moment later
-  setInterval(() => {
-    if (codeIsStale()) {
-      console.log('server.js changed on disk - restarting with the new version...');
-      server.close();
-      setTimeout(() => process.exit(0), 300);
-    }
-  }, 3000).unref();
+  if (SUPERVISED && !HOSTED) {
+    // Updated code on disk: exit so Start-RcpWebTool.bat starts the new version a moment later
+    setInterval(() => {
+      if (codeIsStale()) {
+        console.log('server.js changed on disk - restarting with the new version...');
+        server.close();
+        setTimeout(() => process.exit(0), 300);
+      }
+    }, 3000).unref();
+  }
+
+  server.listen(PORT, HOST, () => {
+    console.log(
+      HOSTED
+        ? `Crediff RCP Web Tool (HOSTED) listening on ${HOST}:${PORT} for ${PUBLIC_ORIGIN}  [build ${BUILD}]`
+        : `Crediff RCP Web Tool running at http://127.0.0.1:${PORT}  [build ${BUILD}]`
+    );
+  });
 }
 
-server.listen(PORT, HOST, () => {
-  console.log(
-    HOSTED
-      ? `Crediff RCP Web Tool (HOSTED) listening on ${HOST}:${PORT} for ${PUBLIC_ORIGIN}  [build ${BUILD}]`
-      : `Crediff RCP Web Tool running at http://127.0.0.1:${PORT}  [build ${BUILD}]`
-  );
-});
+module.exports = requestHandler;

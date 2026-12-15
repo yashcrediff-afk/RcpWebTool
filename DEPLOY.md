@@ -3,7 +3,18 @@
 The hosted version needs a login, keeps AI keys on the server, and runs behind HTTPS.
 The local version (`Start-RcpWebTool.bat`) is unchanged.
 
-## Steps (any Linux server with Docker and a domain pointing at it)
+## Option A: Free Hosting on Vercel
+1. Push this `RcpWebTool` folder to GitHub.
+2. Import the repository at https://vercel.com (**Framework Preset: Other**).
+3. Add Environment Variables in Vercel Project Settings:
+   - `RCP_MODE` = `hosted`
+   - `RCP_PUBLIC_ORIGIN` = `https://<your-project>.vercel.app` (no trailing slash)
+   - `RCP_SESSION_SECRET` = random 32+ characters
+   - `RCP_USERS` = output from `node make-user.js admin`
+   - `GEMINI_API_KEY` (or `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY`)
+4. Deploy. `vercel.json` + `api/index.js` handle login, CSP, and `/api/ai/proxy` automatically (`maxDuration: 60s`).
+
+## Option B: Self-Hosting with Docker (any Linux server)
 1. Copy this folder to the server.
 2. `cp .env.example .env` and fill it in:
    - `RCP_DOMAIN` / `RCP_PUBLIC_ORIGIN` - your address, e.g. `rcp.crediff.in`

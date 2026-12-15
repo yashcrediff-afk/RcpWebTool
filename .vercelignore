@@ -1,0 +1,17 @@
+.vs/
+.git/
+Start-RcpWebTool.bat
+Connect-Claude.bat
+Connect-ChatGPT.bat
+Connect-ChatGPT.ps1
+connect-claude.js
+mcp-server.js
+Crediff-RCP.mcpb
+build-extension.js
+make-user.js
+Dockerfile
+docker-compose.yml
+Caddyfile
+.dockerignore
+.env
+.env.*
