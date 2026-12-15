@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Crediff RCP - Sign in</title>
+  <link rel="stylesheet" href="styles.css" />
+  <style>
+    body { display:flex; align-items:center; justify-content:center; min-height:100vh; }
+    .login { width:min(360px, 92vw); display:flex; flex-direction:column; gap:12px; padding:26px; border-radius:14px;
+             background:var(--panel, #111827); border:1px solid var(--border, #1f2937); }
+    .login h1 { margin:0 0 4px; font-size:18px; }
+    .login input { width:100%; box-sizing:border-box; }
+    #err { color:#fca5a5; font-size:12px; min-height:16px; }
+  </style>
+</head>
+<body>
+  <form class="login" id="loginForm" autocomplete="on">
+    <h1>Crediff RCP</h1>
+    <label class="field">Username<input id="username" name="username" autocomplete="username" required autofocus /></label>
+    <label class="field">Password<input id="password" name="password" type="password" autocomplete="current-password" required /></label>
+    <div id="err" role="alert"></div>
+    <button class="primary" id="btnLogin" type="submit">Sign in</button>
+  </form>
+  <script src="js/login.js"></script>
+</body>
+</html>

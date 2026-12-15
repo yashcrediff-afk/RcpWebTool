@@ -1,0 +1,6 @@
+.env
+.git
+node_modules
+*.bat
+mcp-server.js
+connect-claude.js

@@ -1,0 +1,22 @@
+# Hosted Crediff RCP: the app behind Caddy, which gets and renews the HTTPS certificate automatically.
+services:
+  rcp:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    expose: ["4173"]
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [rcp]
+    ports: ["80:80", "443:443"]
+    environment:
+      RCP_DOMAIN: ${RCP_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+volumes:
+  caddy_data:
