@@ -12,8 +12,8 @@ Standalone browser tool to take a raw architectural **PDF or Image** and output 
 1. **Upload PDF / Image** (or click **Load Sample Plan** to test immediately).
 2. **Calibrate Scale (2-Click):** Click two points of a known dimension (e.g., `900` mm door or scale bar) and enter the distance in mm.
 3. **Detect or Draw Rooms:**
-   - Click **AI Detect** to open **AI Detect & Place**. In the hosted website, choose an AI provider and enter its API key once if the site administrator has not configured one. Click **Analyze Plan & Place RCP**; the plan is sent directly to that provider and the result is placed without copying the plan, prompt, or reply. The key stays in this browser. A ChatGPT subscription does not include OpenAI API access.
-   - Logged-in ChatGPT / Claude websites and desktop apps cannot be controlled by a hosted browser page. A collapsed manual copy/paste fallback is available if needed. To use desktop apps and Claude MCP automatically, run the local tool described below.
+   - Click **AI Detect** to open **AI Detect & Place**. In the hosted website, choose an AI provider and enter its API key once if the site administrator has not configured one. Click **Analyze Plan & Place RCP**; the plan is sent directly to that provider and the result is placed without copying the plan, prompt, or reply. The key is saved in this browser and sent only to that provider. A ChatGPT subscription does not include OpenAI API access.
+   - The hosted website uses direct provider integration only; it does not offer a paste-the-AI-reply workflow. It cannot use your logged-in ChatGPT / Claude website or control desktop apps. To use desktop apps and Claude MCP automatically, run the local tool described below.
    - In the local tool, **Desktop AI Apps** is the default AI tab. Choose **Open & Place RCP** for Claude with Crediff MCP, or **Send Plan & Prompt** for a vision chat app; paste that app's JSON answer into **Apply AI reply**. Ollama / LM Studio are selected under **Use AI in RCP**.
    - Alternatively, draw rooms manually with **Room Rect** / **Room Poly** and **Add Bed**.
 4. **Generate RCP & Optional AI Improve Room:**
@@ -36,7 +36,7 @@ After changing the code, run `node build-extension.js` and reinstall the new `Cr
 - The server listens on 127.0.0.1 only and rejects requests from other websites (Host/Origin/Sec-Fetch-Site checks, JSON-only writes).
 - Only `index.html`, `styles.css` and `js/*.js` are served. AI proxy calls are limited to localhost and the official OpenAI, Anthropic, Google and OpenRouter hosts.
 - `rcp_open_plan` only reads .pdf/.png/.jpg/.jpeg files (max 40 MB) at the path you give the AI connector.
-- API keys you type in the tool stay in your browser (localStorage) and are only sent to the AI provider you chose.
+- API keys you type are saved in your browser (localStorage) and sent directly to the AI provider you chose.
 - ChatGPT MCP sends plan images to OpenAI when the connector reads the plan. The runtime key is entered only into the local setup script and is not saved by this tool.
 
 ## Hosting for the whole team

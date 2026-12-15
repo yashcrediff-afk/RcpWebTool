@@ -912,7 +912,6 @@
         const el = $(id);
         if (el) el.style.display = 'none';
       }
-      if ($('webExternalAiCard')) $('webExternalAiCard').style.display = 'flex';
       if ($('btnRunAi')) $('btnRunAi').textContent = 'Analyze Plan & Place RCP';
       const sel = $('aiProvider');
       if (sel) {
@@ -2175,59 +2174,6 @@
       }
     });
 
-    // Hosted web fallback: copy Plan PNG + Prompt for external ChatGPT/Claude web tabs and apply pasted JSON
-    $('btnCopyWebPng')?.addEventListener('click', async () => {
-      const msg = $('webExternalMsg');
-      if (!state.hasPlan) {
-        msg.style.color = '#fca5a5';
-        msg.textContent = 'Upload a PDF or Image first.';
-        return;
-      }
-      try {
-        const dataUrl = AI.canvasToPngDataUrl(state.baseCanvas, 1800, true);
-        const W = state.baseCanvas.width || 1, H = state.baseCanvas.height || 1;
-        const k = Math.min(1, 1800 / Math.max(W, H));
-        AI.setLastImageSize(Math.round(W * k), Math.round(H * k));
-        const [hdr, b64] = String(dataUrl).split(',');
-        const mime = (/:(.*?);/.exec(hdr) || [])[1] || 'image/png';
-        const bin = atob(b64);
-        const u8 = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-        const blob = new Blob([u8], { type: mime });
-        if (navigator.clipboard && window.ClipboardItem) {
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-          msg.style.color = '#6ee7b7';
-          msg.textContent = 'Plan PNG copied to clipboard — paste it into ChatGPT / Claude.';
-        } else {
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = (state.fileName || 'plan') + '-ai.png';
-          a.click();
-          msg.style.color = '#6ee7b7';
-          msg.textContent = 'Downloaded Plan PNG — upload it into ChatGPT / Claude.';
-        }
-      } catch (err) {
-        msg.style.color = '#fca5a5';
-        msg.textContent = err.message || 'Could not copy Plan PNG.';
-      }
-    });
-
-    $('btnCopyWebPrompt')?.addEventListener('click', async () => {
-      const msg = $('webExternalMsg');
-      try {
-        const prompt = AI.buildFloorPlanPrompt(state.ruleSet.roomTypes, state.specMode, state.pdfTextHints);
-        await navigator.clipboard.writeText(prompt);
-        msg.style.color = '#6ee7b7';
-        msg.textContent = 'Prompt copied — paste it into ChatGPT / Claude with the PNG.';
-      } catch (err) {
-        msg.style.color = '#fca5a5';
-        msg.textContent = err.message || 'Could not copy prompt.';
-      }
-    });
-
-    $('btnOpenChatGptWeb')?.addEventListener('click', () => window.open('https://chatgpt.com/', '_blank', 'noopener,noreferrer'));
-    $('btnOpenClaudeWeb')?.addEventListener('click', () => window.open('https://claude.ai/', '_blank', 'noopener,noreferrer'));
-
     async function applyExternalAiReply(raw, msg) {
       try {
         if (!state.hasPlan) throw new Error('Upload a PDF or Image first.');
@@ -2251,9 +2197,6 @@
       }
     }
 
-    $('btnApplyWebReply')?.addEventListener('click', () =>
-      applyExternalAiReply($('webExternalReply')?.value || '', $('webExternalMsg'))
-    );
     $('btnApplyDesktopReply')?.addEventListener('click', () =>
       applyExternalAiReply($('desktopExternalReply')?.value || '', $('desktopExternalMsg'))
     );
