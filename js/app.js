@@ -894,12 +894,23 @@
     if (me.mode === 'hosted') {
       AI.setHosted(true, me.providers || {});
       state.hostedProviders = me.providers || {};
-      // Windows-PC app launcher/MCP needs the local PC server; on web keep External AI copy/paste tab available
+      const managedProviders = Object.entries(state.hostedProviders)
+        .filter(([, available]) => available)
+        .map(([provider]) => (AI.PROVIDERS[provider] || {}).label || provider);
+      const hostedNotice = $('hostedAiSetupNotice');
+      if (hostedNotice) {
+        hostedNotice.textContent = managedProviders.length > 0
+          ? `Automatic placement is ready with administrator-managed ${managedProviders.join(', ')} access.`
+          : 'Automatic placement needs an AI provider API key. Enter it once below; it stays in this browser. This site has no administrator-managed AI key. A ChatGPT subscription does not include API access.';
+        hostedNotice.style.display = 'block';
+        hostedNotice.style.borderColor = managedProviders.length > 0 ? 'rgba(16, 185, 129, 0.55)' : 'rgba(245, 158, 11, 0.55)';
+        hostedNotice.style.color = managedProviders.length > 0 ? '#6ee7b7' : '#fcd34d';
+      }
       for (const id of ['desktopAppsCard', 'claudeExtCard']) {
         const el = $(id);
         if (el) el.style.display = 'none';
       }
-      if ($('tabAiDesktop')) $('tabAiDesktop').textContent = 'External AI Apps';
+      if ($('tabAiDesktop')) $('tabAiDesktop').textContent = 'Manual AI websites';
       if ($('webExternalAiCard')) $('webExternalAiCard').style.display = 'flex';
       const sel = $('aiProvider');
       if (sel) {
@@ -1927,6 +1938,7 @@
     }
     $('tabAiDirect').addEventListener('click', () => setAiTab('direct'));
     $('tabAiDesktop').addEventListener('click', () => setAiTab('desktop'));
+    $('btnUseAutomaticAi')?.addEventListener('click', () => setAiTab('direct'));
 
     async function tryAutoFillLocalModels(prov) {
       if (prov !== 'ollama' && prov !== 'lmstudio') return;

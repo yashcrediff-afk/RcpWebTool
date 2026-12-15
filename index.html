@@ -250,13 +250,14 @@
       <div class="modal-body">
         <div class="tabs">
           <button class="tab-btn active" id="tabAiDirect">Use AI in RCP</button>
-          <button class="tab-btn" id="tabAiDesktop">Desktop AI Apps</button>
+          <button class="tab-btn" id="tabAiDesktop">External AI Apps</button>
         </div>
 
         <div id="paneAiDirect" style="display:flex;flex-direction:column;gap:10px;">
           <div style="font-size:12px;line-height:1.5;color:var(--muted);">
-            Run vision AI directly on the open plan using local Ollama / LM Studio or your API key.
+            Automatically detect rooms and place the RCP on this plan. No copying the plan or AI reply is needed.
           </div>
+          <div id="hostedAiSetupNotice" role="status" style="display:none;padding:9px 10px;border:1px solid var(--border);border-radius:8px;font-size:12px;line-height:1.5;"></div>
           <div class="row-2">
             <label class="field">
               Provider
@@ -322,9 +323,10 @@
 
           <div class="card" id="webExternalAiCard" style="display:none;gap:8px;">
             <div class="card-title">
-              <span>External AI Apps (ChatGPT / Claude Web)</span>
+              <span>Manual AI website workflow</span>
             </div>
-            <div style="color:var(--muted);">Browsers cannot auto-launch desktop apps on your PC. Copy the Plan PNG &amp; Prompt into ChatGPT or Claude, then paste the JSON reply below (or run <b>Start-RcpWebTool.bat</b> locally for 1-click PC app launch &amp; Claude MCP).</div>
+            <div style="color:var(--muted);">This option requires copy/paste. To place automatically without copying the plan, use <b>Use AI in RCP</b> and connect an AI provider. A hosted website cannot access your desktop AI login or launch local apps; the local Crediff tool supports the desktop launcher and Claude MCP.</div>
+            <button id="btnUseAutomaticAi" class="success">Use automatic AI in RCP</button>
             <div class="row-2">
               <button id="btnCopyWebPng" class="primary">1. Copy Plan PNG</button>
               <button id="btnCopyWebPrompt" class="primary">2. Copy Prompt</button>

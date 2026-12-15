@@ -12,7 +12,8 @@ Standalone browser tool to take a raw architectural **PDF or Image** and output 
 1. **Upload PDF / Image** (or click **Load Sample Plan** to test immediately).
 2. **Calibrate Scale (2-Click):** Click two points of a known dimension (e.g., `900` mm door or scale bar) and enter the distance in mm.
 3. **Detect or Draw Rooms:**
-   - Click **AI Detect** to open **AI Detect & Place**. Under **Use AI in RCP**, choose **OpenAI API**, enter an API key, click **Test**, then **Detect Rooms & Place RCP**. This sends the plan directly from the web app to a ChatGPT model; no separate chat, tunnel, or copy/paste is needed. The API key and billing are separate from a ChatGPT subscription. The external-app tab is optional.
+   - Click **AI Detect** to open **AI Detect & Place**. Under **Use AI in RCP**, choose a provider, enter its API key once if required, then click **Detect Rooms & Place RCP**. The app sends the plan directly to that provider and places the result without copy/paste. A ChatGPT subscription does not include OpenAI API access.
+   - On the hosted Vercel site, automatic AI needs a provider API key entered in the browser or configured by the site administrator. Logged-in ChatGPT / Claude websites and desktop apps cannot be controlled by a hosted browser page. To use desktop apps and Claude MCP automatically, run the local tool described below; the hosted **Manual AI websites** tab is only a copy/paste fallback.
    - Alternatively, draw rooms manually with **Room Rect** / **Room Poly** and **Add Bed**.
 4. **Generate RCP & Optional AI Improve Room:**
    - Places `Lights` → `Diffusers` → `Sprinklers` → `Detectors` using all 19 room types, lumen lux targets, coverage radii, and 9 clearance rules.

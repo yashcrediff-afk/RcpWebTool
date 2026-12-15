@@ -59,3 +59,26 @@ test('keeps all fixture categories clear of a detected interior wall', () => {
   assert.ok(result.fixtures.every((fixture) => !isOnWall(fixture.point)));
   assert.ok(!result.issues.some((issue) => issue.kind === 'Wall'));
 });
+
+test('keeps bedroom lights in a regular grid and coordinates services on grid rows around the bed', () => {
+  const room = rectangleRoom('bedroom', 'Bedroom', 4200, 3600);
+  const bed = {
+    centre: { x: 2100, y: 1800 },
+    lengthMm: 2000,
+    widthMm: 1500,
+    angleRad: 0
+  };
+  const result = Planner.generateLayout([room], [bed], rules);
+  const lights = result.fixtures.filter((fixture) => fixture.category === 'Lights');
+  const lightRows = [...new Set(lights.map((fixture) => fixture.point.y))];
+  const lightColumns = [...new Set(lights.map((fixture) => fixture.point.x))];
+
+  assert.equal(lights.length, 4);
+  assert.equal(lightRows.length, 2);
+  assert.equal(lightColumns.length, 2);
+  assert.ok(result.fixtures.every((fixture) =>
+    lightRows.some((row) => Math.abs(fixture.point.y - row) <= 1)
+  ));
+  assert.ok(result.fixtures.every((fixture) => !Planner.pointOverBed(bed, fixture.point, fixture.category)));
+  assert.ok(!result.issues.some((issue) => ['Wall', 'Clash', 'Spacing', 'Bed'].includes(issue.kind)));
+});
