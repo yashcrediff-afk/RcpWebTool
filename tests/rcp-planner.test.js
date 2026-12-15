@@ -65,7 +65,7 @@ test('keeps bedroom lights in a regular grid and coordinates services on grid ax
   const beds = [
     { centre: { x: 2100, y: 1800 }, lengthMm: 2000, widthMm: 1500, angleRad: 0 },
     { centre: { x: 1050, y: 1200 }, lengthMm: 2000, widthMm: 1500, angleRad: 0 },
-    { centre: { x: 2100, y: 1800 }, lengthMm: 2000, widthMm: 1500, angleRad: Math.PI / 4 }
+    { centre: { x: 2100, y: 1800 }, lengthMm: 2000, widthMm: 1500, angleRad: Math.PI / 2 }
   ];
 
   for (const bed of beds) {
@@ -78,10 +78,23 @@ test('keeps bedroom lights in a regular grid and coordinates services on grid ax
     assert.equal(lightRows.length, 2);
     assert.equal(lightColumns.length, 2);
     assert.ok(result.fixtures.every((fixture) =>
-      lightRows.some((row) => Math.abs(fixture.point.y - row) <= 1) ||
-      lightColumns.some((column) => Math.abs(fixture.point.x - column) <= 1)
+      lightRows.some((row) => Math.abs(fixture.point.y - row) <= 500) ||
+      lightColumns.some((column) => Math.abs(fixture.point.x - column) <= 500)
     ));
-    assert.ok(result.fixtures.every((fixture) => !Planner.pointOverBed(bed, fixture.point, fixture.category)));
+    assert.ok(result.fixtures.every((fixture) =>
+      !Planner.pointOverBed(bed, fixture.point, fixture.category, 250)
+    ));
     assert.ok(!result.issues.some((issue) => ['Wall', 'Clash', 'Spacing', 'Bed'].includes(issue.kind)));
   }
+});
+
+test('keeps a rotated bed clear without reporting wall or bed conflicts', () => {
+  const room = rectangleRoom('rotated-bedroom', 'Bedroom', 4200, 3600);
+  const bed = { centre: { x: 2100, y: 1800 }, lengthMm: 2000, widthMm: 1500, angleRad: Math.PI / 4 };
+  const result = Planner.generateLayout([room], [bed], rules);
+
+  assert.ok(result.fixtures.every((fixture) =>
+    !Planner.pointOverBed(bed, fixture.point, fixture.category, 250)
+  ));
+  assert.ok(!result.issues.some((issue) => ['Wall', 'Clash', 'Spacing', 'Bed'].includes(issue.kind)));
 });

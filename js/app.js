@@ -162,17 +162,10 @@
     if (Array.isArray(res.beds)) {
       const newBeds = res.beds
         .filter((b) => Array.isArray(b.centre))
-        .map((b) => {
-          const wPx = (b.widthNorm || b.lengthNorm || 0.14) * W;
-          const hPx = (b.heightNorm || b.widthNorm || 0.12) * H;
-          return {
-            id: `ai_b_${nextBedNum++}`,
-            centrePx: { x: b.centre[0] * W, y: b.centre[1] * H },
-            lengthPx: wPx,
-            widthPx: hPx,
-            angleRad: 0
-          };
-        });
+        .map((b) => ({
+          id: `ai_b_${nextBedNum++}`,
+          ...AI.bedGeometryFromNormalized(b, W, H)
+        }));
       if (mergeRegion && state.beds.length > 0) {
         const keptBeds = state.beds.filter((bd) => !inMerge(bd.centrePx));
         state.beds = keptBeds.concat(newBeds);

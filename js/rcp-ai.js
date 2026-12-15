@@ -584,6 +584,8 @@
       '   - STRICT WALL BOUNDING: NEVER extend a room box outside the building perimeter walls into white-space margin specification notes, callout text, legend columns, title blocks, revision tables, schedules, or key plans.',
       '   - MULTI-DRAWING SHEETS: If multiple floor plans appear on one sheet, trace ONLY enclosed architectural rooms strictly on their structural/partition walls.',
       '   - Rooms MUST NOT overlap each other. Trace Bathroom / En-suite / WC strictly inside its tiled wet-room walls (do not include hallway door space). An L/U-shaped Hallway/Corridor must wrap around Utility/Bathroom using a 6+ point polygon without overlapping them.',
+      '   - ROOMS VS FURNITURE: Create a room only when permanent walls enclose a floor area. Do not split out wardrobes, fitted cupboards, beds, counters, or other furniture as rooms; include them in the containing room. Treat a walk-in wardrobe separately only when it is enclosed by architectural walls and a doorway.',
+      '   - Keep true rectangular rooms rectangular and trace L/U-shaped rooms with their actual wall outline; never use a bounding box that includes another room, furniture footprint, or open void.',
       '   - Do NOT merge a Balcony / Terrace / Patio (sliding doors, exterior railings, decking) into Living / K/D/L; trace outdoor spaces separately as "External" (0 ceiling fittings).',
       '   - Do NOT double-count open-plan K/D/L (trace it as one combined Living polygon).',
       '   - Use exact room label from the drawing (e.g. "Bedroom 1", "En-suite", "Open Plan K/D/L", "Utility", "Hallway", "Balcony").',
@@ -971,6 +973,21 @@
     return { scaleCalibration, rooms, beds };
   }
 
+  function bedGeometryFromNormalized(bed, imageWidth, imageHeight) {
+    const horizontalPx = (Number(bed.widthNorm) || Number(bed.lengthNorm) || 0.14) * imageWidth;
+    const verticalPx = (Number(bed.heightNorm) || Number(bed.widthNorm) || 0.12) * imageHeight;
+    const horizontal = horizontalPx >= verticalPx;
+    return {
+      centrePx: {
+        x: Number(bed.centre[0]) * imageWidth,
+        y: Number(bed.centre[1]) * imageHeight
+      },
+      lengthPx: Math.max(horizontalPx, verticalPx),
+      widthPx: Math.min(horizontalPx, verticalPx),
+      angleRad: horizontal ? 0 : Math.PI / 2
+    };
+  }
+
   function drawNormalizedGrid(ctx, w, h) {
     ctx.save();
     ctx.strokeStyle = 'rgba(37, 99, 235, 0.22)';
@@ -1347,6 +1364,7 @@
     isHosted,
     setLastImageSize,
     sanitizeFloorPlanResult,
+    bedGeometryFromNormalized,
     unmapResultFromCrop,
     prepareCanvasForAi,
     canvasToPngDataUrl

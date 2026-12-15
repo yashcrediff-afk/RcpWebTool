@@ -165,7 +165,7 @@
 
   function bedClearMm(ruleOrSize) {
     const sz = typeof ruleOrSize === 'number' ? ruleOrSize : (ruleOrSize && ruleOrSize.fittingSizeMm) || 150;
-    return Math.max(75, Math.round(sz * 0.5));
+    return Math.max(BED_SIDE_CLEAR_MM, Math.round(sz * 0.5));
   }
 
   function pointOverBed(bed, p, category, marginMm = 0) {
@@ -483,7 +483,7 @@
     const origL = gridPts.map(toLocal);
     const minSpc = Math.max(rule.minSpacingMm, 1);
 
-    for (const marginMm of [160, 75]) {
+    for (const marginMm of [bedClearMm(rule)]) {
       const clear = (u, v) => {
         const w = toWorld({ x: u, y: v });
         return (
@@ -584,8 +584,9 @@
     const bL = beds.flatMap(bedCorners).map(toLocal);
     const u0 = Math.min(...rL.map((p) => p.x)), u1 = Math.max(...rL.map((p) => p.x));
     const v0 = Math.min(...rL.map((p) => p.y)), v1 = Math.max(...rL.map((p) => p.y));
-    const bu0 = Math.min(...bL.map((p) => p.x)) - 100, bu1 = Math.max(...bL.map((p) => p.x)) + 100;
-    const bv0 = Math.min(...bL.map((p) => p.y)) - 100, bv1 = Math.max(...bL.map((p) => p.y)) + 100;
+    const bedMargin = bedClearMm(rule);
+    const bu0 = Math.min(...bL.map((p) => p.x)) - bedMargin, bu1 = Math.max(...bL.map((p) => p.x)) + bedMargin;
+    const bv0 = Math.min(...bL.map((p) => p.y)) - bedMargin, bv1 = Math.max(...bL.map((p) => p.y)) + bedMargin;
     const strips = [
       { u0, u1: bu0, v0, v1 },
       { u0: bu1, u1, v0, v1 },
@@ -598,7 +599,7 @@
     const clear = (w) =>
       Geo.pointInPolygon(w, pts) &&
       Geo.distanceToEdge(w, pts) >= rule.wallOffsetMm - WALL_EPS &&
-      !beds.some((b) => pointOverBed(b, w, rule.category, 80));
+      !beds.some((b) => pointOverBed(b, w, rule.category, bedMargin));
 
     for (const s of strips) {
       const z = { u0: s.u0, v0: s.v0, u1: s.u1, v1: s.v1, width: s.u1 - s.u0, depth: s.v1 - s.v0 };
@@ -1758,7 +1759,8 @@
           });
         }
 
-        if (roomBeds.some((b) => pointOverBed(b, a.point, a.category, Math.max(45, Math.round((a.fittingSizeMm || 150) * 0.35))))) {
+        const bedClearance = bedClearMm(a);
+        if (roomBeds.some((b) => pointOverBed(b, a.point, a.category, bedClearance))) {
           issues.push({
             severity: 'Warning',
             kind: 'Bed',
@@ -1766,7 +1768,7 @@
             roomName: room.name || room.id,
             category: a.category,
             fixtureId: a.id,
-            message: `${RcpCategory.singular(a.category)} overlaps the bed.`
+            message: `${RcpCategory.singular(a.category)} is within ${bedClearance} mm of the bed.`
           });
         }
 

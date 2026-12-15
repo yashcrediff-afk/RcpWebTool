@@ -32,6 +32,32 @@ test('recognises keys pasted into the wrong provider', () => {
   assert.equal(AI.checkKeyFormat('gemini', '').ok, false);
 });
 
+test('preserves horizontal and vertical bed orientations when converting plan coordinates', () => {
+  const horizontal = AI.bedGeometryFromNormalized(
+    { centre: [0.4, 0.6], widthNorm: 0.2, heightNorm: 0.1 },
+    1000,
+    800
+  );
+  assert.deepEqual(horizontal, {
+    centrePx: { x: 400, y: 480 },
+    lengthPx: 200,
+    widthPx: 80,
+    angleRad: 0
+  });
+
+  const vertical = AI.bedGeometryFromNormalized(
+    { centre: [0.4, 0.6], widthNorm: 0.1, heightNorm: 0.2 },
+    1000,
+    800
+  );
+  assert.deepEqual(vertical, {
+    centrePx: { x: 400, y: 480 },
+    lengthPx: 160,
+    widthPx: 100,
+    angleRad: Math.PI / 2
+  });
+});
+
 test('verifyConnection checks the Gemini key with a header and picks the model', async () => {
   const calls = mockFetch((url) => ({
     body: { models: [
