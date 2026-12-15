@@ -557,7 +557,21 @@ const ALLOWED_HOSTS = new Set(
   HOSTED ? HOSTED_ORIGINS.map((o) => { try { return new URL(o).host.toLowerCase(); } catch { return ''; } }).filter(Boolean) : [`127.0.0.1:${PORT}`, `localhost:${PORT}`]
 );
 const ALLOWED_ORIGINS = new Set(HOSTED ? HOSTED_ORIGINS : [`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
-const STATIC_ALLOW = /^(index\.html|login\.html|styles\.css|js\/[A-Za-z0-9_.-]+\.js|vendor\/[A-Za-z0-9_.-]+\.js)$/;
+// Explicit literal fs.promises.readFile paths so Vercel's @vercel/nft bundles every static file
+const STATIC_READERS = Object.freeze({
+  'index.html': () => fs.promises.readFile(path.join(__dirname, 'index.html')),
+  'login.html': () => fs.promises.readFile(path.join(__dirname, 'login.html')),
+  'styles.css': () => fs.promises.readFile(path.join(__dirname, 'styles.css')),
+  'js/app.js': () => fs.promises.readFile(path.join(__dirname, 'js', 'app.js')),
+  'js/login.js': () => fs.promises.readFile(path.join(__dirname, 'js', 'login.js')),
+  'js/rcp-ai.js': () => fs.promises.readFile(path.join(__dirname, 'js', 'rcp-ai.js')),
+  'js/rcp-export.js': () => fs.promises.readFile(path.join(__dirname, 'js', 'rcp-export.js')),
+  'js/rcp-planner.js': () => fs.promises.readFile(path.join(__dirname, 'js', 'rcp-planner.js')),
+  'js/rcp-rules.js': () => fs.promises.readFile(path.join(__dirname, 'js', 'rcp-rules.js')),
+  'vendor/pdf-lib.min.js': () => fs.promises.readFile(path.join(__dirname, 'vendor', 'pdf-lib.min.js')),
+  'vendor/pdf.min.js': () => fs.promises.readFile(path.join(__dirname, 'vendor', 'pdf.min.js')),
+  'vendor/pdf.worker.min.js': () => fs.promises.readFile(path.join(__dirname, 'vendor', 'pdf.worker.min.js'))
+});
 const PUBLIC_STATIC = /^(login\.html|styles\.css|js\/login\.js)$/;
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -856,30 +870,23 @@ async function requestHandler(req, res) {
     return;
   }
 
-  const relPath = rawUrl === '/' ? 'index.html' : rawUrl.replace(/^\/+/, '');
-  if (!STATIC_ALLOW.test(relPath)) {
+  const relPath = rawUrl === '/' ? 'index.html' : rawUrl.split('?')[0].replace(/^\/+/, '');
+  const loadStatic = Object.prototype.hasOwnProperty.call(STATIC_READERS, relPath) ? STATIC_READERS[relPath] : null;
+  if (!loadStatic) {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
     return;
   }
-  const fullPath = path.resolve(ROOT, relPath);
 
-  if (!fullPath.startsWith(ROOT + path.sep) && fullPath !== path.join(ROOT, 'index.html')) {
-    res.writeHead(403, { 'Content-Type': 'text/plain' });
-    res.end('Forbidden');
-    return;
-  }
-
-  fs.readFile(fullPath, (err, data) => {
-    if (err) {
-      res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('Not found');
-      return;
-    }
-    const ext = path.extname(fullPath).toLowerCase();
+  try {
+    const data = await loadStatic();
+    const ext = path.extname(relPath).toLowerCase();
     res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-store, must-revalidate' });
     res.end(data);
-  });
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not found');
+  }
 }
 
 function localRequest(method, urlPath, timeoutMs) {
