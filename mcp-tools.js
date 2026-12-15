@@ -101,8 +101,9 @@ function toolList(mode) {
 }
 
 function instructions(mode) {
-  return 'Use these rcp_* tools whenever the user mentions Crediff RCP, the RCP tool, or placing the RCP / reflected ceiling plan on a plan, PDF or image. ' +
-    'They work on the Crediff RCP app, not on the Revit model, so do not use Revit tools for these requests. ' +
+  return 'For any request about the plan open in Crediff RCP or placing its RCP, use only these rcp_* tools. ' +
+    'They operate on the Crediff RCP app, not the Revit model: never call Revit tools or claim to have changed Revit. ' +
+    'If these tools are unavailable, stop and ask the user to reconnect Crediff RCP instead of switching to another integration. ' +
     (mode === 'live' ? '' : 'If the user gives a file path, call rcp_open_plan first. ') +
     'Steps: rcp_get_plan (look at the image), then rcp_place_rooms with every room traced, check the returned preview and fix rooms if needed, and rcp_export when the user wants the PDF/PNG.';
 }

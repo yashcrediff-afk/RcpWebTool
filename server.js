@@ -184,15 +184,17 @@ const MCP_CLIENT_MATCH = {
   antigravity: /antigravity/i,
   vscode: /visual studio code|vscode|copilot/i
 };
-function appIsLive(appId) {
-  const now = Date.now();
-  for (const [name, seen] of bridge.mcpClients) {
+function isMcpClientLive(appId, clients, now = Date.now()) {
+  for (const [name, seen] of clients) {
     if (now - seen > 45000) continue;
     if (appId === 'vscode' && /cursor/i.test(name)) continue;
     if (MCP_CLIENT_MATCH[appId] && MCP_CLIENT_MATCH[appId].test(name)) return true;
   }
-  // Older connector copies say hello without a client name: they are the Claude Desktop extension
-  return appId === 'claude' && now - bridge.mcpSeenAnon < 45000;
+  return false;
+}
+
+function appIsLive(appId) {
+  return isMcpClientLive(appId, bridge.mcpClients);
 }
 
 // Node to start the connector with: the real node.exe, unless this server runs inside Claude's built-in Node
@@ -462,7 +464,13 @@ function sendJson(res, status, obj) {
 
 
 // ---------- MCP bridge: lets Claude (via mcp-server.js) read the plan and place rooms/RCP in the open page ----------
-const bridge = { mcpSeen: 0, mcpSeenAnon: 0, mcpClients: new Map(), plan: null, activeClientId: '', cmdSeq: 0, queue: [], pollWaiters: [], results: new Map(), resultWaiters: new Map(), lastPoll: 0 };
+const BRIDGE_POLL_WAIT_MS = 20000;
+const BRIDGE_PAGE_STALE_MS = 30000;
+const bridge = { mcpSeen: 0, mcpClients: new Map(), plan: null, activeClientId: '', cmdSeq: 0, queue: [], pollWaiters: [], results: new Map(), resultWaiters: new Map(), lastPoll: 0 };
+
+function isBridgePageConnected(lastPoll, hasPendingPoll, now = Date.now()) {
+  return hasPendingPoll || now - lastPoll < BRIDGE_PAGE_STALE_MS;
+}
 
 function bridgeDeliver() {
   while (bridge.queue.length > 0 && bridge.pollWaiters.length > 0) {
@@ -497,14 +505,13 @@ async function handleBridge(req, res, rawUrl) {
     bridge.mcpSeen = Date.now();
     const client = String((body && body.client) || '').slice(0, 80);
     if (client) bridge.mcpClients.set(client, Date.now());
-    else bridge.mcpSeenAnon = Date.now();
     sendJson(res, 200, { ok: true });
     return true;
   }
   if (route === '/api/bridge/status' && req.method === 'GET') {
     const p = bridge.plan;
     sendJson(res, 200, {
-      pageConnected: Date.now() - bridge.lastPoll < 8000,
+      pageConnected: isBridgePageConnected(bridge.lastPoll, bridge.pollWaiters.length > 0),
       claudeConnected: appIsLive('claude'),
       aiAppConnected: Date.now() - bridge.mcpSeen < 45000,
       aiApps: [...bridge.mcpClients].filter(([, t]) => Date.now() - t < 45000).map(([n]) => n),
@@ -515,7 +522,7 @@ async function handleBridge(req, res, rawUrl) {
   }
   if (route === '/api/bridge/poll' && req.method === 'GET') {
     bridge.lastPoll = Date.now();
-    const wait = Math.min(Number(u.searchParams.get('wait')) || 20000, 30000);
+    const wait = Math.min(Number(u.searchParams.get('wait')) || BRIDGE_POLL_WAIT_MS, 30000);
     const clientId = u.searchParams.get('clientId') || '';
     const visible = u.searchParams.get('visible') === '1';
     if (clientId) {
@@ -858,16 +865,17 @@ function isAllowedTarget(urlStr) {
   return false;
 }
 
-function prepareUpstream(targetUrl, headers) {
-  if (!HOSTED) return { url: targetUrl, headers: headers || {} };
+function prepareUpstream(targetUrl, headers, hosted = HOSTED, serverKeys = SERVER_KEYS) {
+  if (!hosted) return { url: targetUrl, headers: headers || {} };
   const u = new URL(targetUrl);
   const src = headers || {};
-  const serverKey = SERVER_KEYS[u.hostname] || '';
+  const serverKey = serverKeys[u.hostname] || '';
   const queryKey = u.searchParams.get('key') || '';
   const hdrKey = src['x-api-key'] || src['X-Api-Key'] || '';
+  const googleHdrKey = src['x-goog-api-key'] || src['X-Goog-Api-Key'] || '';
   const authHdr = src.authorization || src.Authorization || '';
   const clientBearer = authHdr.replace(/^Bearer\s+/i, '').trim();
-  const isManaged = queryKey === 'server-managed' || hdrKey === 'server-managed' || clientBearer === 'server-managed';
+  const isManaged = queryKey === 'server-managed' || hdrKey === 'server-managed' || googleHdrKey === 'server-managed' || clientBearer === 'server-managed';
 
   const h = {};
   for (const name of Object.keys(src)) {
@@ -875,7 +883,7 @@ function prepareUpstream(targetUrl, headers) {
     if (l === 'content-type' || l === 'anthropic-version') h[name] = src[name];
   }
 
-  if (serverKey && (isManaged || (!queryKey && !hdrKey && !clientBearer))) {
+  if (serverKey && (isManaged || (!queryKey && !hdrKey && !googleHdrKey && !clientBearer))) {
     u.searchParams.delete('key');
     if (u.hostname === 'generativelanguage.googleapis.com') u.searchParams.set('key', serverKey);
     else if (u.hostname === 'api.anthropic.com') h['x-api-key'] = serverKey;
@@ -883,8 +891,9 @@ function prepareUpstream(targetUrl, headers) {
   } else {
     if (isManaged) throw new Error('Enter your own API key for this provider.');
     if (hdrKey) h['x-api-key'] = hdrKey;
+    if (googleHdrKey) h['x-goog-api-key'] = googleHdrKey;
     if (authHdr) h.Authorization = authHdr;
-    if (u.hostname === 'generativelanguage.googleapis.com' && !u.searchParams.get('key')) {
+    if (u.hostname === 'generativelanguage.googleapis.com' && !u.searchParams.get('key') && !h['x-goog-api-key']) {
       throw new Error('Enter your own Gemini API key.');
     }
     if (u.hostname === 'api.anthropic.com' && !h['x-api-key']) {
@@ -1222,3 +1231,6 @@ if (require.main === module) {
 }
 
 module.exports = requestHandler;
+module.exports.isMcpClientLive = isMcpClientLive;
+module.exports.isBridgePageConnected = isBridgePageConnected;
+module.exports.prepareUpstream = prepareUpstream;

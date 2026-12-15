@@ -1995,7 +1995,7 @@
         b.dataset.provider = prov;
         b.innerHTML =
           `<span class="pc-top"><span class="pc-logo" style="background:${look.color}">${look.letter}</span><span class="pc-name">${esc(meta.short)}</span></span>` +
-          (ready ? `<span class="pc-badge ready">${serverManaged(prov) ? 'Team key' : 'Connected'}</span>` : meta.localOnly ? '<span class="pc-badge">This PC</span>' : '');
+          (ready ? `<span class="pc-badge ready">${serverManaged(prov) ? 'Team key' : 'Key accepted'}</span>` : meta.localOnly ? '<span class="pc-badge">This PC</span>' : '');
         b.addEventListener('click', () => selectProvider(prov, { userClick: true }));
         grid.appendChild(b);
       }
@@ -2040,10 +2040,10 @@
       $('aiConnected').hidden = !show;
       $('aiSetup').hidden = !!show;
       if (show) {
-        $('aiConnectedName').textContent = `Connected to ${AI.PROVIDERS[prov].label}`;
+        $('aiConnectedName').textContent = `Using ${AI.PROVIDERS[prov].label}`;
         $('aiConnectedModel').textContent = serverManaged(prov)
-          ? `Team key set up by your administrator · ${cfg.model}`
-          : `Model ${cfg.model}${cfg.modelPinned ? '' : ' (picked automatically)'}${AI.PROVIDERS[prov].cloud ? ' · key saved in this browser' : ''}`;
+          ? `Team API key · ${cfg.model}`
+          : `Model ${cfg.model}${cfg.modelPinned ? '' : ' (picked automatically)'}${AI.PROVIDERS[prov].cloud ? ' · key saved for this site in this browser' : ''}`;
       }
       updateRunButton();
     }
@@ -2061,6 +2061,7 @@
     }
 
     function selectProvider(prov, { userClick = false } = {}) {
+      aiUi.verifySeq++;
       aiUi.provider = prov;
       const meta = AI.PROVIDERS[prov];
       const cfg = loadAiConfig(prov);
@@ -2080,10 +2081,10 @@
       $('aiPrivacy').textContent = managed
         ? 'Plans are sent to the AI service through this website only when you click Analyze.'
         : meta.cloud
-          ? `Your key is saved only in this browser and is sent straight to ${meta.short}, never to Crediff.`
+          ? `Your key is saved for this site in this browser. Requests go directly to ${meta.short}; this site's proxy is only a fallback if direct access is blocked.`
           : 'Runs on this PC. The plan never leaves your computer.';
       populateModelSelect(aiUi.models[prov] || [cfg.model], cfg.model);
-      if (cfg.verified && (managed || !meta.needsKey || cfg.apiKey)) setKeyStatus('ok', `&#10003; Connected · model <b>${esc(cfg.model)}</b>`);
+      if (cfg.verified && (managed || !meta.needsKey || cfg.apiKey)) setKeyStatus('ok', `&#10003; Key accepted · model <b>${esc(cfg.model)}</b> available`);
       else setKeyStatus('', '');
       $('aiError').hidden = true;
       if (userClick) lsSet('rcp_ai_provider', prov);
@@ -2092,8 +2093,8 @@
       else if (userClick && meta.needsKey && !cfg.apiKey) setTimeout(() => $('aiApiKey').focus(), 30);
     }
 
-    // Checks the key (free model-list call), picks the model and saves everything. Returns true when connected.
-    async function verifyKey({ quiet = false } = {}) {
+    // Checks key/model availability; the explicit API test also verifies generation access.
+    async function verifyKey({ quiet = false, testGeneration = false } = {}) {
       const prov = aiUi.provider;
       const meta = AI.PROVIDERS[prov];
       const cfg = readAiFormConfig();
@@ -2107,21 +2108,37 @@
           $('aiApiKey').value = key;
           const other = AI.PROVIDERS[fmt.wrongProvider].short;
           setKeyStatus('busy', `That is ${/^[aeiou]/i.test(other) ? 'an' : 'a'} ${other} key, so ${other} is now selected. Checking...`);
-          return verifyKey({ quiet });
+          return verifyKey({ quiet, testGeneration });
         }
       }
       const seq = ++aiUi.verifySeq;
-      setKeyStatus('busy', meta.cloud ? `Checking your ${meta.short} key...` : `Looking for ${meta.short} on this PC...`);
+      setKeyStatus('busy', testGeneration
+        ? `Testing ${meta.short} API access...`
+        : meta.cloud ? `Checking your ${meta.short} key...` : `Looking for ${meta.short} on this PC...`);
       $('btnTestAi').disabled = true;
       try {
-        const { model, models } = await AI.verifyConnection(cfg);
+        const { model: selectedModel, models } = await AI.verifyConnection(cfg);
         if (seq !== aiUi.verifySeq) return false;
+        let model = selectedModel;
+        if (testGeneration) {
+          let testedModel = model;
+          await AI.testConnection({
+            ...cfg,
+            model,
+            onModelChange: (next) => {
+              testedModel = next;
+              if (typeof cfg.onModelChange === 'function') cfg.onModelChange(next);
+            }
+          });
+          if (seq !== aiUi.verifySeq) return false;
+          model = testedModel;
+        }
         aiUi.models[prov] = models;
         const finalCfg = { ...cfg, model };
         saveAiConfig(finalCfg, { verified: true });
         populateModelSelect(models, model);
         $('btnForgetKey').hidden = !(meta.needsKey && !serverManaged(prov));
-        setKeyStatus('ok', `&#10003; Connected · model <b>${esc(model)}</b>`);
+        setKeyStatus('ok', `&#10003; ${testGeneration ? 'API test passed' : 'Key accepted'} · model <b>${esc(model)}</b>`);
         renderProviderGrid();
         updateRunButton();
         return true;
@@ -2131,7 +2148,7 @@
         const tip = err.kind === 'network' || err.kind === 'busy' ? ' <button type="button" data-retry-verify>Try again</button>' : '';
         setKeyStatus('err', esc(err.message) + tip);
         const retry = document.querySelector('[data-retry-verify]');
-        if (retry) retry.addEventListener('click', () => verifyKey());
+        if (retry) retry.addEventListener('click', () => verifyKey({ quiet, testGeneration }));
         renderProviderGrid();
         updateRunButton();
         return false;
@@ -2183,7 +2200,7 @@
       selectProvider(prov);
       setKeyStatus('ok', 'Key removed from this browser.');
     });
-    $('btnTestAi').addEventListener('click', () => verifyKey());
+    $('btnTestAi').addEventListener('click', () => verifyKey({ testGeneration: true }));
     $('btnAiChange').addEventListener('click', () => {
       showConnectedSummary(false);
       selectProvider(aiUi.provider);
@@ -2358,7 +2375,10 @@
       lmstudio: { letter: 'S', color: '#7c3aed', desc: 'Local AI on this PC. Use it under Built-in AI.' }
     };
     const LIVE_SITE = 'https://rcp-web-tool.vercel.app';
-    const AI_PROMPT = 'Place the RCP on the plan open in Crediff RCP';
+    const AI_PROMPT =
+      'Use only the Crediff RCP tools (rcp_get_plan, rcp_place_rooms and rcp_export) for the plan open in Crediff RCP. ' +
+      'Do not use Revit tools or claim to edit the Revit model. First call rcp_get_plan and inspect the plan, then call rcp_place_rooms with every room and bed, inspect the returned preview, and fix any missed or overlapping rooms. ' +
+      'If the Crediff RCP tools are unavailable, stop and ask me to reconnect the Crediff RCP connector; do not switch to Revit.';
 
     function setLaunchMsg(kind, text) {
       const msg = $('desktopLaunchMsg');
@@ -2389,6 +2409,10 @@
 
     // Opens the app with the request already typed in: nothing to copy
     async function launchApp(app) {
+      if (!app.liveConnected) {
+        setLaunchMsg('warn', `${app.name} is configured but not connected to Crediff RCP. Fully quit and reopen ${app.name}, then wait for its status to show Connected before sending the request.`);
+        return;
+      }
       setLaunchMsg('busy', `Opening ${app.name}...`);
       const d = await postJson('/api/desktop-apps/open', { id: app.id, path: app.path, prompt: AI_PROMPT });
       setLaunchMsg(d.configuredMcp ? 'ok' : 'warn', d.configuredMcp
@@ -2430,7 +2454,7 @@
           const chip = app.liveConnected
             ? '<span class="chip ok">Connected</span>'
             : app.mcpCapable
-              ? app.mcpConfigured ? '<span class="chip info">Set up · start app</span>' : '<span class="chip warn">Not connected</span>'
+              ? app.mcpConfigured ? '<span class="chip info">Configured · not connected</span>' : '<span class="chip warn">Not connected</span>'
               : local ? '<span class="chip">Local model</span>' : '';
           const row = document.createElement('div');
           row.className = 'app-row';

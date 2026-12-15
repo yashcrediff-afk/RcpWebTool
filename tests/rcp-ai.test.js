@@ -45,6 +45,37 @@ test('verifyConnection checks the Gemini key with a header and picks the model',
   assert.ok(!calls[0].url.includes('key='), 'key must not be in the URL for direct calls');
 });
 
+test('hosted Gemini key falls back through the same-site proxy if direct access fails', async () => {
+  const previousLocation = global.location;
+  const wasHosted = AI.isHosted();
+  const key = 'AIzaSyA1234567890abcdefghijklmnopqrstu';
+  const calls = [];
+  AI.setHosted(true, {});
+  global.location = { protocol: 'https:' };
+  global.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).startsWith('https://generativelanguage.googleapis.com/')) throw new TypeError('Failed to fetch');
+    return {
+      status: 200,
+      text: async () => JSON.stringify({
+        models: [{ name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] }]
+      })
+    };
+  };
+  try {
+    const r = await AI.verifyConnection({ provider: 'gemini', apiKey: key, model: '' });
+    assert.equal(r.model, 'gemini-2.5-flash');
+    assert.equal(calls[1].url, '/api/ai/proxy');
+    const proxyBody = JSON.parse(calls[1].init.body);
+    assert.equal(proxyBody.headers['x-goog-api-key'], key);
+    assert.ok(!proxyBody.url.includes(key));
+  } finally {
+    AI.setHosted(wasHosted, {});
+    if (previousLocation === undefined) delete global.location;
+    else global.location = previousLocation;
+  }
+});
+
 test('a rejected key gives a clear message', async () => {
   mockFetch(() => ({ status: 400, body: { error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT' } } }));
   await assert.rejects(
