@@ -269,7 +269,7 @@
       'Coordinate system: normalized [x, y] from 0.0 to 1.0 relative to full image width and height ([0,0]=top-left, [1,1]=bottom-right). Use the faint 0.1 dashed coordinate grid and edge ticks (0.1..0.9) on the image to place corners precisely.',
       '',
       'TASKS:',
-      '1. ROOMS: Trace EVERY enclosed interior room/space across the ENTIRE apartment footprint (top to bottom, left to right) STRICTLY along its thick inner architectural walls (4 points for rectangles; 6+ points for L/U-shaped rooms, max 40 rooms). Never leave any interior floor area (such as an unlabeled Living / Kitchen / Dining zone next to a Terrace/Balcony) untraced.',,
+      '1. ROOMS: Trace EVERY enclosed interior room/space across the ENTIRE apartment footprint (top to bottom, left to right) STRICTLY along its thick inner architectural walls (4 points for rectangles; 6+ points for L/U-shaped rooms, max 40 rooms). Never leave any interior floor area (such as an unlabeled Living / Kitchen / Dining zone next to a Terrace/Balcony) untraced.',
       '   - STRICT WALL BOUNDING: NEVER extend a room box outside the building perimeter walls into white-space margin specification notes, callout text, legend columns, title blocks, revision tables, schedules, or key plans.',
       '   - MULTI-DRAWING SHEETS: If multiple floor plans appear on one sheet, trace ONLY enclosed architectural rooms strictly on their structural/partition walls.',
       '   - Rooms MUST NOT overlap each other. Trace Bathroom / En-suite / WC strictly inside its tiled wet-room walls (do not include hallway door space). An L/U-shaped Hallway/Corridor must wrap around Utility/Bathroom using a 6+ point polygon without overlapping them.',

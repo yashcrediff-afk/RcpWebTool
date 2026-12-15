@@ -250,7 +250,7 @@
       <div class="modal-body">
         <div class="tabs">
           <button class="tab-btn active" id="tabAiDirect">Use AI in RCP</button>
-          <button class="tab-btn" id="tabAiDesktop">External AI Apps</button>
+          <button class="tab-btn" id="tabAiDesktop">Desktop AI Apps</button>
         </div>
 
         <div id="paneAiDirect" style="display:flex;flex-direction:column;gap:10px;">
@@ -300,16 +300,17 @@
               <span>Installed Desktop AI Apps</span>
               <button id="btnScanDesktopApps" style="padding:3px 9px;font-size:11px;">Scan</button>
             </div>
-            <div style="color:var(--muted);">Click <b>Open &amp; Give Prompt</b> to connect, launch the app on this PC, and send the prompt below directly.</div>
-            <label class="field" style="gap:4px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span>Default Prompt</span>
-                <button id="btnResetDesktopPrompt" style="padding:2px 7px;font-size:10px;">Reset</button>
-              </div>
-              <textarea id="desktopDefaultPrompt" rows="2"></textarea>
-            </label>
+            <div style="color:var(--muted);">Choose an app to send the plan and ready-to-use prompt. Claude with Crediff MCP places directly; for other apps, paste the JSON answer below.</div>
             <div id="desktopAppsList" style="display:flex;flex-direction:column;gap:6px;max-height:210px;overflow-y:auto;"></div>
             <div id="desktopLaunchMsg" style="font-size:11px;color:var(--muted);"></div>
+          </div>
+
+          <div class="card" id="desktopReplyCard" style="display:none;gap:8px;">
+            <div class="card-title">Apply AI reply</div>
+            <div style="color:var(--muted);">For apps without the Crediff MCP connection, copy their JSON reply, paste it here, then apply it. The RCP tool places and checks the fixtures.</div>
+            <textarea id="desktopExternalReply" rows="4" placeholder="Paste the AI's JSON reply here..."></textarea>
+            <button id="btnApplyDesktopReply" class="success" style="align-self:flex-end;">Apply JSON &amp; Place RCP</button>
+            <div id="desktopExternalMsg" role="status" style="font-size:11px;color:var(--muted);"></div>
           </div>
 
           <div class="card" id="claudeExtCard" style="gap:6px;">

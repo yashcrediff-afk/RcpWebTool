@@ -935,6 +935,7 @@
       return;
     }
 
+    if ($('tabAiDesktop')) $('tabAiDesktop').textContent = 'Desktop AI Apps';
     startMcpBridge();
     // An old server process keeps old code. A server started by Start-RcpWebTool.bat restarts itself;
     // otherwise show one clear instruction, and hide it as soon as the new server answers.
@@ -1967,7 +1968,7 @@
       syncAiProviderFields(cfg.provider);
       $('aiError').style.display = 'none';
       if ($('desktopLaunchMsg')) $('desktopLaunchMsg').textContent = '';
-      setAiTab('direct');
+      setAiTab(AI.isHosted() ? 'direct' : 'desktop');
       openModal('aiModal');
       if (!AI.isHosted()) {
         tryAutoFillLocalModels(cfg.provider);
@@ -2015,24 +2016,10 @@
       }
     });
 
-    const DEFAULT_DESKTOP_PROMPT =
-      'Place the RCP on the plan open in Crediff RCP. Trace EVERY room across the whole apartment (including any unlabeled Living / Kitchen / Dining area wrapping around Terrace/Balcony) strictly along inner wall faces (keep balconies/terraces as External, L/U hallways with 6+ points, no overlapping rooms), mark beds if shown, and apply Crediff UK rules (no lights in bathrooms; straight rectangular grids clear of walls and beds). Verify the returned preview has no missing rooms or wall hits.';
-
-    function initDesktopPromptField() {
-      const el = $('desktopDefaultPrompt');
-      if (!el) return;
-      if (!el.value.trim()) {
-        el.value = lsGet('rcp_desktop_prompt') || DEFAULT_DESKTOP_PROMPT;
-      }
-    }
-    initDesktopPromptField();
-    $('desktopDefaultPrompt').addEventListener('input', () => {
-      try { localStorage.setItem('rcp_desktop_prompt', $('desktopDefaultPrompt').value); } catch { /* ignore */ }
-    });
-    $('btnResetDesktopPrompt').addEventListener('click', () => {
-      $('desktopDefaultPrompt').value = DEFAULT_DESKTOP_PROMPT;
-      try { localStorage.removeItem('rcp_desktop_prompt'); } catch { /* ignore */ }
-    });
+    const MCP_DESKTOP_PROMPT =
+      'Use the Crediff RCP tools to inspect the open plan, trace every room and visible bed, place the RCP, and check the result. Keep rooms inside their walls, do not overlap rooms, keep lights out of bathrooms and off beds, and verify all wall and clearance checks before finishing.';
+    const VISION_DESKTOP_PROMPT =
+      'Analyze the attached floor plan. Return only the room, bed, and scale-calibration JSON requested below. Trace all rooms inside their walls and mark visible beds. Do not invent rooms, dimensions, or fixture locations; Crediff RCP will place and check the fixtures.';
 
     // Desktop AI Apps: detect installed apps, configure MCP, open & give prompt directly
     async function refreshDesktopApps() {
@@ -2043,6 +2030,10 @@
         const res = await (await fetch('/api/desktop-apps', { cache: 'no-store' })).json();
         const apps = res.apps || [];
         listEl.innerHTML = '';
+        const needsReply = apps.some((app) =>
+          !app.mcpCapable && app.id !== 'ollama' && app.id !== 'lmstudio'
+        );
+        if ($('desktopReplyCard')) $('desktopReplyCard').style.display = needsReply ? 'flex' : 'none';
         if (apps.length === 0) {
           listEl.innerHTML = '<div style="color:var(--muted);padding:6px 0;">No supported desktop AI apps detected on this PC.</div>';
           return;
@@ -2061,17 +2052,18 @@
           const btn = document.createElement('button');
           btn.className = app.mcpCapable || app.id === 'chatgpt' ? 'primary' : '';
           btn.style.cssText = 'padding:5px 10px;font-size:11px;flex-shrink:0;';
-          btn.textContent = app.id === 'ollama' || app.id === 'lmstudio' ? 'Open App' : 'Open & Give Prompt';
+          btn.textContent = app.id === 'ollama' || app.id === 'lmstudio'
+            ? 'Open App'
+            : app.mcpCapable ? 'Open & Place RCP' : 'Send Plan & Prompt';
           btn.addEventListener('click', async () => {
             const msg = $('desktopLaunchMsg');
             btn.disabled = true;
             msg.style.color = '#94a3b8';
             msg.textContent = `Opening ${app.name} and sending prompt...`;
             try {
-              const userPrompt = ($('desktopDefaultPrompt')?.value || '').trim() || DEFAULT_DESKTOP_PROMPT;
               const prompt = app.mcpCapable
-                ? userPrompt
-                : `${userPrompt}\n\n${AI.buildFloorPlanPrompt(state.ruleSet.roomTypes, state.specMode, state.pdfTextHints)}`;
+                ? MCP_DESKTOP_PROMPT
+                : `${VISION_DESKTOP_PROMPT}\n\n${AI.buildFloorPlanPrompt(state.ruleSet.roomTypes, state.specMode, state.pdfTextHints)}`;
               const imageDataUrl = !app.mcpCapable && state.hasPlan ? AI.canvasToPngDataUrl(state.baseCanvas, 1800, true) : '';
               if (imageDataUrl) {
                 const W = state.baseCanvas.width || 1, H = state.baseCanvas.height || 1;
@@ -2086,9 +2078,19 @@
               const d = await r.json().catch(() => ({ error: 'Failed to launch desktop app.' }));
               if (!r.ok) throw new Error(d.error || 'Failed to launch desktop app.');
               msg.style.color = '#6ee7b7';
-              msg.textContent = app.mcpCapable
-                ? `Opened ${app.name}${d.configuredMcp ? ' (MCP connected)' : ''} & sent prompt. Press Enter in ${app.name} to run!`
-                : `Opened ${app.name} & sent plan image + prompt.`;
+              if (app.mcpCapable && d.configuredMcp) {
+                msg.textContent = `Opened ${app.name} with Crediff MCP. Press Enter to place and check the RCP.`;
+              } else if (app.mcpCapable) {
+                msg.style.color = '#fcd34d';
+                msg.textContent = `Opened ${app.name}, but Crediff MCP is not connected. Click Connect Claude once, then retry.`;
+              } else if (app.id === 'ollama' || app.id === 'lmstudio') {
+                msg.textContent = `Opened ${app.name}. To analyze this plan, select it under Use AI in RCP and choose a loaded vision model.`;
+              } else if (d.savedPngPath) {
+                msg.textContent = `Plan and JSON-only prompt opened in ${app.name}. Review them and press Enter; then paste its JSON reply below.`;
+              } else {
+                msg.style.color = '#fcd34d';
+                msg.textContent = `Opened ${app.name}, but the plan image was not attached. Try again or choose another detected app.`;
+              }
               refreshDesktopApps();
             } catch (err) {
               msg.style.color = '#fca5a5';
@@ -2224,25 +2226,35 @@
     $('btnOpenChatGptWeb')?.addEventListener('click', () => window.open('https://chatgpt.com/', '_blank', 'noopener,noreferrer'));
     $('btnOpenClaudeWeb')?.addEventListener('click', () => window.open('https://claude.ai/', '_blank', 'noopener,noreferrer'));
 
-    $('btnApplyWebReply')?.addEventListener('click', () => {
-      const msg = $('webExternalMsg');
+    async function applyExternalAiReply(raw, msg) {
       try {
         if (!state.hasPlan) throw new Error('Upload a PDF or Image first.');
-        const raw = ($('webExternalReply')?.value || '').trim();
-        if (!raw) throw new Error('Paste the JSON reply first.');
+        if (!raw.trim()) throw new Error('Paste the AI JSON reply first.');
         const W = state.baseCanvas.width || 1, H = state.baseCanvas.height || 1;
         const k = Math.min(1, 1800 / Math.max(W, H));
         AI.setLastImageSize(Math.round(W * k), Math.round(H * k));
         const parsed = AI.parseJsonBlock(raw);
         const clean = AI.sanitizeFloorPlanResult(parsed, state.ruleSet.roomTypes, state.pdfTextHints);
+        if (!Array.isArray(clean.rooms) || clean.rooms.length === 0) {
+          throw new Error('The reply contains no usable rooms. Copy the complete JSON response and try again.');
+        }
         applyAiFloorPlanResult(clean);
+        msg.style.color = '#94a3b8';
+        msg.textContent = 'Checking room geometry and placing RCP...';
+        await runGenerate();
         closeModal('aiModal');
-        runGenerate();
       } catch (err) {
         msg.style.color = '#fca5a5';
-        msg.textContent = err.message;
+        msg.textContent = err.message || 'Could not apply the AI reply.';
       }
-    });
+    }
+
+    $('btnApplyWebReply')?.addEventListener('click', () =>
+      applyExternalAiReply($('webExternalReply')?.value || '', $('webExternalMsg'))
+    );
+    $('btnApplyDesktopReply')?.addEventListener('click', () =>
+      applyExternalAiReply($('desktopExternalReply')?.value || '', $('desktopExternalMsg'))
+    );
 
     $('btnRunAi').addEventListener('click', async () => {
       const cfg = readAiFormConfig();

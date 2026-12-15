@@ -14,6 +14,7 @@ Standalone browser tool to take a raw architectural **PDF or Image** and output 
 3. **Detect or Draw Rooms:**
    - Click **AI Detect** to open **AI Detect & Place**. Under **Use AI in RCP**, choose a provider, enter its API key once if required, then click **Detect Rooms & Place RCP**. The app sends the plan directly to that provider and places the result without copy/paste. A ChatGPT subscription does not include OpenAI API access.
    - On the hosted Vercel site, automatic AI needs a provider API key entered in the browser or configured by the site administrator. Logged-in ChatGPT / Claude websites and desktop apps cannot be controlled by a hosted browser page. To use desktop apps and Claude MCP automatically, run the local tool described below; the hosted **Manual AI websites** tab is only a copy/paste fallback.
+   - In the local tool, **Desktop AI Apps** is the default AI tab. Choose **Open & Place RCP** for Claude with Crediff MCP, or **Send Plan & Prompt** for a vision chat app; paste that app's JSON answer into **Apply AI reply**. Ollama / LM Studio are selected under **Use AI in RCP**.
    - Alternatively, draw rooms manually with **Room Rect** / **Room Poly** and **Add Bed**.
 4. **Generate RCP & Optional AI Improve Room:**
    - Places `Lights` → `Diffusers` → `Sprinklers` → `Detectors` using all 19 room types, lumen lux targets, coverage radii, and 9 clearance rules.
