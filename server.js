@@ -578,8 +578,10 @@ function guardRequest(req, res) {
   if (!ALLOWED_HOSTS.has(hostHdr)) return deny('Blocked: unexpected Host header.');
   const origin = req.headers.origin;
   if (origin && !ALLOWED_ORIGINS.has(origin)) return deny('Blocked: request from another website.');
+  const rawPath = (req.url || '/').split('?')[0];
+  const isApiOrMutation = rawPath.startsWith('/api/') || (req.method !== 'GET' && req.method !== 'HEAD');
   const site = req.headers['sec-fetch-site'];
-  if (site && !['same-origin', 'none'].includes(site)) return deny('Blocked: cross-site request.');
+  if (isApiOrMutation && site && !['same-origin', 'none'].includes(site)) return deny('Blocked: cross-site request.');
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     if (!/^application\/json/i.test(String(req.headers['content-type'] || ''))) return deny('Blocked: JSON body required.');
   }
