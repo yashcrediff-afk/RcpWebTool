@@ -294,7 +294,7 @@
         </div>
 
         <div id="paneAiDesktop" style="display:none;flex-direction:column;gap:10px;font-size:12px;line-height:1.5;">
-          <div class="card" style="gap:8px;">
+          <div class="card" id="desktopAppsCard" style="gap:8px;">
             <div class="card-title">
               <span>Installed Desktop AI Apps</span>
               <button id="btnScanDesktopApps" style="padding:3px 9px;font-size:11px;">Scan</button>
@@ -318,6 +318,27 @@
             </div>
             <div id="claudeState" role="status" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);">Checking Claude Desktop...</div>
             <div id="claudeInstallMsg" style="font-size:11px;color:var(--muted);"></div>
+          </div>
+
+          <div class="card" id="webExternalAiCard" style="display:none;gap:8px;">
+            <div class="card-title">
+              <span>External AI Apps (ChatGPT / Claude Web)</span>
+            </div>
+            <div style="color:var(--muted);">Browsers cannot auto-launch desktop apps on your PC. Copy the Plan PNG &amp; Prompt into ChatGPT or Claude, then paste the JSON reply below (or run <b>Start-RcpWebTool.bat</b> locally for 1-click PC app launch &amp; Claude MCP).</div>
+            <div class="row-2">
+              <button id="btnCopyWebPng" class="primary">1. Copy Plan PNG</button>
+              <button id="btnCopyWebPrompt" class="primary">2. Copy Prompt</button>
+              <button id="btnOpenChatGptWeb">Open ChatGPT</button>
+              <button id="btnOpenClaudeWeb">Open Claude</button>
+            </div>
+            <label class="field" style="gap:4px;">
+              3. Paste JSON Reply
+              <textarea id="webExternalReply" rows="3" placeholder="Paste the JSON reply from ChatGPT / Claude here..."></textarea>
+            </label>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span id="webExternalMsg" style="font-size:11px;color:var(--muted);"></span>
+              <button id="btnApplyWebReply" class="success" style="flex-shrink:0;">Apply Reply &amp; Place RCP</button>
+            </div>
           </div>
         </div>
 

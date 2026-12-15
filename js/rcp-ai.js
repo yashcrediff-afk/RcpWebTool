@@ -272,7 +272,7 @@
       '1. ROOMS: Trace EVERY enclosed interior room/space across the ENTIRE apartment footprint (top to bottom, left to right) STRICTLY along its thick inner architectural walls (4 points for rectangles; 6+ points for L/U-shaped rooms, max 40 rooms). Never leave any interior floor area (such as an unlabeled Living / Kitchen / Dining zone next to a Terrace/Balcony) untraced.',,
       '   - STRICT WALL BOUNDING: NEVER extend a room box outside the building perimeter walls into white-space margin specification notes, callout text, legend columns, title blocks, revision tables, schedules, or key plans.',
       '   - MULTI-DRAWING SHEETS: If multiple floor plans appear on one sheet, trace ONLY enclosed architectural rooms strictly on their structural/partition walls.',
-      '   - Rooms MUST NOT overlap each other. An L/U-shaped Hallway/Corridor must wrap around Utility/Bathroom using a 6+ point polygon without covering them.',
+      '   - Rooms MUST NOT overlap each other. Trace Bathroom / En-suite / WC strictly inside its tiled wet-room walls (do not include hallway door space). An L/U-shaped Hallway/Corridor must wrap around Utility/Bathroom using a 6+ point polygon without overlapping them.',
       '   - Do NOT merge a Balcony / Terrace / Patio (sliding doors, exterior railings, decking) into Living / K/D/L; trace outdoor spaces separately as "External" (0 ceiling fittings).',
       '   - Do NOT double-count open-plan K/D/L (trace it as one combined Living polygon).',
       '   - Use exact room label from the drawing (e.g. "Bedroom 1", "En-suite", "Open Plan K/D/L", "Utility", "Hallway", "Balcony").',
@@ -541,14 +541,14 @@
       }
     }
 
-    // Snap shared wall coordinates across adjacent rooms (within 1.0% of page) for clean alignment
+    // Snap shared wall coordinates across adjacent rooms (within 1.4% of page) for clean alignment
     const snapAxisCoords = (idx) => {
       const vals = [];
       for (const rm of rooms) for (const p of rm.polygon) vals.push(p[idx]);
       vals.sort((a, b) => a - b);
       const clusters = [];
       for (const v of vals) {
-        if (clusters.length > 0 && Math.abs(v - clusters[clusters.length - 1].avg) < 0.01) {
+        if (clusters.length > 0 && Math.abs(v - clusters[clusters.length - 1].avg) < 0.014) {
           const c = clusters[clusters.length - 1];
           c.items.push(v);
           c.avg = c.items.reduce((s, x) => s + x, 0) / c.items.length;
@@ -558,13 +558,46 @@
       }
       for (const rm of rooms) {
         for (const p of rm.polygon) {
-          const hit = clusters.find((c) => Math.abs(p[idx] - c.avg) < 0.01);
+          const hit = clusters.find((c) => Math.abs(p[idx] - c.avg) < 0.014);
           if (hit) p[idx] = Number(hit.avg.toFixed(4));
         }
       }
     };
     snapAxisCoords(0);
     snapAxisCoords(1);
+
+    // Trim rectangular Hall/Corridor edges back to adjacent enclosed rooms so they don't cut into bedrooms/bathrooms
+    const isBox4 = (poly) => poly.length === 4 &&
+      Math.abs(poly[0][1] - poly[1][1]) < 1e-3 &&
+      Math.abs(poly[1][0] - poly[2][0]) < 1e-3 &&
+      Math.abs(poly[2][1] - poly[3][1]) < 1e-3 &&
+      Math.abs(poly[3][0] - poly[0][0]) < 1e-3;
+    const isCirculationRoom = (rm) => rm.roomType === 'Hall' || rm.roomType === 'Corridor' || /\b(hall|hallway|corridor|landing|foyer)\b/i.test(rm.name || '');
+    for (const hall of rooms) {
+      if (!isCirculationRoom(hall) || !isBox4(hall.polygon)) continue;
+      let hx0 = Math.min(...hall.polygon.map((p) => p[0])), hx1 = Math.max(...hall.polygon.map((p) => p[0]));
+      let hy0 = Math.min(...hall.polygon.map((p) => p[1])), hy1 = Math.max(...hall.polygon.map((p) => p[1]));
+      for (const enc of rooms) {
+        if (enc === hall || isCirculationRoom(enc) || !isBox4(enc.polygon)) continue;
+        const ex0 = Math.min(...enc.polygon.map((p) => p[0])), ex1 = Math.max(...enc.polygon.map((p) => p[0]));
+        const ey0 = Math.min(...enc.polygon.map((p) => p[1])), ey1 = Math.max(...enc.polygon.map((p) => p[1]));
+        const ox0 = Math.max(hx0, ex0), ox1 = Math.min(hx1, ex1);
+        const oy0 = Math.max(hy0, ey0), oy1 = Math.min(hy1, ey1);
+        const ow = ox1 - ox0, oh = oy1 - oy0;
+        if (ow <= 0.004 || oh <= 0.004) continue;
+        const hw = hx1 - hx0, hh = hy1 - hy0, ew = ex1 - ex0, eh = ey1 - ey0;
+        if (ow >= hw * 0.65 || ow >= ew * 0.75) {
+          if (ey1 <= hy1 && oh <= hh * 0.45 && ey1 < hy1 - 0.015) hy0 = ey1;
+          else if (ey0 >= hy0 && oh <= hh * 0.45 && ey0 > hy0 + 0.015) hy1 = ey0;
+        } else if (oh >= hh * 0.65 || oh >= eh * 0.75) {
+          if (ex1 <= hx1 && ow <= hw * 0.45 && ex1 < hx1 - 0.015) hx0 = ex1;
+          else if (ex0 >= hx0 && ow <= hw * 0.45 && ex0 > hx0 + 0.015) hx1 = ex0;
+        }
+      }
+      if (hx1 - hx0 > 0.02 && hy1 - hy0 > 0.02) {
+        hall.polygon = [[hx0, hy0], [hx1, hy0], [hx1, hy1], [hx0, hy1]];
+      }
+    }
 
     const beds = [];
     if (Array.isArray(raw?.beds)) {

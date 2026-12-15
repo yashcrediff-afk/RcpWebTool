@@ -551,7 +551,11 @@
           }
         }
         if (ptsL.every((p) => clear(p.x, p.y))) {
-          const cost = ptsL.reduce((s, p, i) => s + Math.hypot(p.x - origL[i].x, p.y - origL[i].y), 0);
+          const xs = uniqueSortedCoords(ptsL.map((p) => p.x), 50);
+          const ys = uniqueSortedCoords(ptsL.map((p) => p.y), 50);
+          const minSpan = Math.min(xs.length >= 2 ? xs[1] - xs[0] : Infinity, ys.length >= 2 ? ys[1] - ys[0] : Infinity);
+          const crampPenalty = minSpan < 1100 ? (1100 - minSpan) * 2.5 : 0;
+          const cost = ptsL.reduce((s, p, i) => s + Math.hypot(p.x - origL[i].x, p.y - origL[i].y), 0) + crampPenalty;
           if (cost < bestCost) {
             bestCost = cost;
             bestPts = ptsL.map(toWorld);
@@ -570,71 +574,6 @@
       if (allowPartial && bestPartial) return bestPartial;
     }
     return null;
-  }
-
-  // Slide any wall-hitting row/column as a single straight line so rectangular grids stay aligned and wall-clear
-  function linesOffWalls(pts, rule, gridPts, beds) {
-    if (!currentWallTest || !gridPts || gridPts.length === 0) return gridPts;
-    if (!gridPts.some((p) => currentWallTest(p))) return gridPts;
-    const angle = Geo.axisAngle(pts);
-    const { toLocal, toWorld } = makeTransform(angle);
-    const origL = gridPts.map(toLocal);
-    const minSpc = Math.max(rule.minSpacingMm || 0, 1);
-    const marginMm = beds && beds.length > 0 ? bedClearMm(rule) : 0;
-    const clear = (u, v) => {
-      const w = toWorld({ x: u, y: v });
-      return (
-        Geo.pointInPolygon(w, pts) &&
-        Geo.distanceToEdge(w, pts) >= rule.wallOffsetMm - WALL_EPS &&
-        !currentWallTest(w) &&
-        (!beds || beds.length === 0 || !beds.some((b) => pointOverBed(b, w, rule.category, marginMm)))
-      );
-    };
-    const ptsL = origL.map((p) => ({ x: p.x, y: p.y }));
-    for (const rows of [true, false]) {
-      const key = (p) => (rows ? p.y : p.x);
-      const lines = uniqueSortedCoords(ptsL.map(key), 50);
-      for (const line of lines) {
-        const members = ptsL.map((_, idx) => idx).filter((i) => Math.abs(key(ptsL[i]) - line) <= 50);
-        if (members.every((i) => clear(ptsL[i].x, ptsL[i].y))) continue;
-        let best = null;
-        for (let d = 50; d <= 1200 && best === null; d += 50) {
-          for (const sh of [d, -d]) {
-            const to = line + sh;
-            if (lines.some((o) => Math.abs(o - line) > 50 && Math.abs(o - to) < minSpc)) continue;
-            if (members.every((i) => (rows ? clear(ptsL[i].x, ptsL[i].y + sh) : clear(ptsL[i].x + sh, ptsL[i].y)))) {
-              best = sh;
-              break;
-            }
-          }
-        }
-        if (best !== null) {
-          for (const i of members) {
-            ptsL[i] = rows ? { x: ptsL[i].x, y: ptsL[i].y + best } : { x: ptsL[i].x + best, y: ptsL[i].y };
-          }
-        } else if (lines.length === 1 && members.length >= 2) {
-          // Single-line hallway/utility row: slide only wall-hitting nodes along the same centerline axis
-          for (const i of members) {
-            if (clear(ptsL[i].x, ptsL[i].y)) continue;
-            for (let d = 50; d <= 550; d += 50) {
-              let moved = false;
-              for (const sh of [d, -d]) {
-                const cx = rows ? ptsL[i].x + sh : ptsL[i].x;
-                const cy = rows ? ptsL[i].y : ptsL[i].y + sh;
-                const tooClose = members.some((j) => j !== i && Math.hypot(ptsL[j].x - cx, ptsL[j].y - cy) < minSpc);
-                if (!tooClose && clear(cx, cy)) {
-                  ptsL[i] = { x: cx, y: cy };
-                  moved = true;
-                  break;
-                }
-              }
-              if (moved) break;
-            }
-          }
-        }
-      }
-    }
-    return ptsL.map(toWorld);
   }
 
   function freeFloorGrid(pts, rule, beds, count) {
@@ -841,9 +780,21 @@
         if (Geo.distanceToEdge(colB, pts) > Geo.distanceToEdge(colA, pts)) [colA, colB] = [colB, colA];
         const rowFirst = toWorld({ x: cm, y: r0 });
         const rowLast = toWorld({ x: cm, y: r1 });
-        if (category === RcpCategory.Diffusers) return [colA, colB, rowFirst, rowLast];
-        if (category === RcpCategory.Detectors) return [rowFirst, rowLast, colB, colA];
-        if (category === RcpCategory.Sprinklers) return [rowLast, rowFirst, colB, colA];
+        // Aligned quarter-offset grid spots along the 2x2 rectangle in case both colA/colB midpoints hit a bed
+        const dr = r1 - r0, dc = c1 - c0;
+        const aisleBackups = [
+          toWorld({ x: c0, y: r0 + dr * 0.72 }),
+          toWorld({ x: c1, y: r0 + dr * 0.72 }),
+          toWorld({ x: c0, y: r0 + dr * 0.28 }),
+          toWorld({ x: c1, y: r0 + dr * 0.28 }),
+          toWorld({ x: c0 + dc * 0.34, y: r1 }),
+          toWorld({ x: c0 + dc * 0.66, y: r1 }),
+          toWorld({ x: c0 + dc * 0.34, y: r0 }),
+          toWorld({ x: c0 + dc * 0.66, y: r0 })
+        ];
+        if (category === RcpCategory.Diffusers) return [colA, colB, rowFirst, rowLast, ...aisleBackups];
+        if (category === RcpCategory.Detectors) return [rowFirst, rowLast, colB, colA, ...aisleBackups];
+        if (category === RcpCategory.Sprinklers) return [rowLast, rowFirst, colB, colA, ...aisleBackups];
         return [];
       },
       // Midpoints & intersections on the light grid, prioritizing mid-bays so fittings never sit on lights
@@ -1117,15 +1068,18 @@
             const total = useZones.reduce((s, z) => s + z.areaM2, 0) || 1;
             const capTarget = Math.min(luxCount, maxCap);
 
-            // When a cutout (e.g. Terrace/Riser) makes decomposeZones orphan >20% of a non-corridor room,
-            // span one unified rectilinear bounding grid across all open bays around the cutout
+            // For multi-zone rooms (e.g. L-shaped Living/KDL wrapping around Balcony/Riser), span one unified
+            // rectilinear bounding grid across open bays so lights form clean aligned rows and columns
             let builtCutoutGrid = false;
-            if (!isNarrowCorridor && !isBedRoom && total / Math.max(areaM2, 0.1) < 0.80) {
-              const fullZ = { u0: minU, v0: minV, u1: maxU, v1: maxV, width: maxU - minU, depth: maxV - minV };
-              const baseN = Math.max(capTarget, centredLine(minU, maxU, rule).length * centredLine(minV, maxV, rule).length);
+            const fullW = maxU - minU, fullD = maxV - minV;
+            const min2DSpan = 2 * rule.wallOffsetMm + Math.max(rule.minSpacingMm, 900);
+            if (!isNarrowCorridor && !isBedRoom && (useZones.length >= 2 || total / Math.max(areaM2, 0.1) < 0.80) && fullW >= min2DSpan && fullD >= min2DSpan) {
+              const fullZ = { u0: minU, v0: minV, u1: maxU, v1: maxV, width: fullW, depth: fullD };
+              const baseN = Math.max(capTarget, centredLine(minU, maxU, rule).length * centredLine(minV, maxV, rule).length, 4);
               let bestPts = [];
               for (let tryN = baseN; tryN <= Math.min(maxCap, baseN + 4); tryN++) {
                 const [nu, nv] = gridFor(tryN, fullZ, rule, maxCap);
+                if (nu < 2 || nv < 2) continue;
                 const us = centredLine(minU, maxU, rule, nu);
                 const vs = centredLine(minV, maxV, rule, nv);
                 const cands = [];
@@ -1138,9 +1092,9 @@
                   }
                 }
                 if (cands.length > bestPts.length) bestPts = cands;
-                if (bestPts.length >= capTarget && vs.length >= 2) break;
+                if (bestPts.length >= Math.max(4, capTarget) && vs.length >= 2) break;
               }
-              if (bestPts.length >= Math.max(3, capTarget)) {
+              if (bestPts.length >= Math.max(4, capTarget)) {
                 centred = bestPts;
                 builtCutoutGrid = true;
               }
@@ -1545,7 +1499,7 @@
     const { ApartmentSpecs } = CrediffRcp.Rules;
     const fixtures = [];
     const roomResults = [];
-    const unplacedSprinklerRooms = new Map();
+    const unplacedFixtures = new Map();
     let nextId = 1;
 
     // Identify main (largest) bedroom for BTR Media Plate Type 2 vs Type 3
@@ -1576,11 +1530,12 @@
           effectiveAreaM2 = Math.max(0.5, areaM2 * (freeCount / samples.length));
         }
       }
-      // Keep fittings off wall lines drawn inside the room (nibs, recesses, partitions). If most of the room
-      // reads as wall (e.g. heavy hatching), ignore the drawing for this room rather than pushing everything out.
-      currentWallTest = roomWallTest(pts, options.isOnWall);
       const roomBeds = beds.filter((b) => Geo.pointInPolygon(b.centre, pts));
       const match = ruleSet.match(room, beds, Geo);
+      const isWetRoom = WET_ROOM_TYPES.includes(match.roomType);
+      // In bathrooms/wet rooms, floor tiles and sanitary outlines are on the floor, not ceiling obstacles:
+      // keep the extract diffuser centred on the ceiling rather than bumped by CAD tile lines
+      currentWallTest = isWetRoom ? null : roomWallTest(pts, options.isOnWall);
       const axisAngle = Geo.axisAngle(pts);
       const isMainBedroom = room.id === mainBedroomId;
       const specNotes = ApartmentSpecs ? ApartmentSpecs.roomNotes(specMode, match.roomType, room.name, isMainBedroom) : [];
@@ -1629,15 +1584,15 @@
               blockedPolys
             );
             if (blockedPolys.some((bp) => Geo.pointInPolygon(placed.point, bp))) continue;
-            if (!placed.clear && category === RcpCategory.Sprinklers) {
-              unplacedSprinklerRooms.set(room.id, {
+            if (!placed.clear) {
+              const key = `${room.id}:${category}`;
+              unplacedFixtures.set(key, {
                 roomId: room.id,
-                roomName: room.name || room.id
+                roomName: room.name || room.id,
+                category
               });
               continue;
             }
-            // Avoid stamping an unplaceable red error fitting in a narrow notch when valid fittings already exist
-            if (!placed.clear && roomPlacedByCat[category].length >= 1) continue;
             roomPlacedByCat[category].push(placed.point);
             const lightingStyle =
               category === RcpCategory.Lights && ApartmentSpecs
@@ -1667,7 +1622,10 @@
         }
 
         // If a compact room (<= 6 m2 like Utility) had any unplaced clearance conflict, re-spread MEP services cleanly
-        if (areaM2 <= 6.0 && roomFixtures.some((f) => f.unplacedWarning && f.category !== RcpCategory.Lights)) {
+        if (
+          areaM2 <= 6.0 &&
+          Array.from(unplacedFixtures.values()).some((f) => f.roomId === room.id && f.category !== RcpCategory.Lights)
+        ) {
           const lightOnly = roomFixtures.filter((f) => f.category === RcpCategory.Lights);
           const idRef = { val: nextId };
           const spreadMep = spreadCompactRoomServices(
@@ -1727,14 +1685,13 @@
     }
 
     const issues = checkLayout(rooms, beds, fixtures, ruleSet, options.isOnWall);
-    for (const room of unplacedSprinklerRooms.values()) {
-      if (fixtures.some((fx) => fx.roomId === room.roomId && fx.category === RcpCategory.Sprinklers)) continue;
+    for (const unplaced of unplacedFixtures.values()) {
+      if (fixtures.some((fx) => fx.roomId === unplaced.roomId && fx.category === unplaced.category)) continue;
       issues.push({
         severity: 'Warning',
         kind: 'Unplaced',
-        ...room,
-        category: RcpCategory.Sprinklers,
-        message: 'No sprinkler was placed because the required clearance could not be maintained.'
+        ...unplaced,
+        message: `No ${RcpCategory.singular(unplaced.category)} was placed because the required wall and clearance distances could not be maintained.`
       });
     }
     return { roomResults, fixtures, issues };
@@ -1756,7 +1713,7 @@
       const match = ruleSet.match(room, beds, Geo);
       const roomFix = fixtures.filter((f) => f.roomId === room.id);
       const roomBeds = beds.filter((b) => Geo.pointInPolygon(b.centre, pts));
-      const wallTest = roomWallTest(pts, isOnWall);
+      const wallTest = WET_ROOM_TYPES.includes(match.roomType) ? null : roomWallTest(pts, isOnWall);
 
       if (room.skipped) continue;
       if (match.kind === MatchKind.None) {

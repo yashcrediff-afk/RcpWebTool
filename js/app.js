@@ -894,11 +894,13 @@
     if (me.mode === 'hosted') {
       AI.setHosted(true, me.providers || {});
       state.hostedProviders = me.providers || {};
-      // Local-machine features do not exist on a hosted server
-      for (const id of ['tabAiDesktop', 'paneAiDesktop']) {
+      // Windows-PC app launcher/MCP needs the local PC server; on web keep External AI copy/paste tab available
+      for (const id of ['desktopAppsCard', 'claudeExtCard']) {
         const el = $(id);
         if (el) el.style.display = 'none';
       }
+      if ($('tabAiDesktop')) $('tabAiDesktop').textContent = 'External AI Apps';
+      if ($('webExternalAiCard')) $('webExternalAiCard').style.display = 'flex';
       const sel = $('aiProvider');
       if (sel) {
         for (const o of Array.from(sel.options)) {
@@ -1809,21 +1811,25 @@
 
     // AI Connector helpers (per-provider profiles just like CrediffCommands.AI)
     function loadAiConfig(provider) {
-      const prov = provider || localStorage.getItem('rcp_ai_provider') || 'ollama';
-      const meta = AI.PROVIDERS[prov] || AI.PROVIDERS.ollama;
+      const defProv = AI.isHosted() ? 'gemini' : 'ollama';
+      let prov = provider || lsGet('rcp_ai_provider') || defProv;
+      if (AI.isHosted() && (prov === 'ollama' || prov === 'lmstudio')) prov = 'gemini';
+      const meta = AI.PROVIDERS[prov] || AI.PROVIDERS[defProv];
       return {
         provider: prov,
-        endpoint: localStorage.getItem(`rcp_ai_${prov}_endpoint`) || meta.defaultEndpoint,
-        model: localStorage.getItem(`rcp_ai_${prov}_model`) || meta.defaultModel,
-        apiKey: localStorage.getItem(`rcp_ai_${prov}_key`) || ''
+        endpoint: lsGet(`rcp_ai_${prov}_endpoint`) || meta.defaultEndpoint,
+        model: lsGet(`rcp_ai_${prov}_model`) || meta.defaultModel,
+        apiKey: lsGet(`rcp_ai_${prov}_key`) || ''
       };
     }
 
     function saveAiConfig(cfg) {
-      localStorage.setItem('rcp_ai_provider', cfg.provider);
-      localStorage.setItem(`rcp_ai_${cfg.provider}_endpoint`, cfg.endpoint || '');
-      localStorage.setItem(`rcp_ai_${cfg.provider}_model`, cfg.model || '');
-      if (cfg.apiKey) localStorage.setItem(`rcp_ai_${cfg.provider}_key`, cfg.apiKey);
+      try {
+        localStorage.setItem('rcp_ai_provider', cfg.provider);
+        localStorage.setItem(`rcp_ai_${cfg.provider}_endpoint`, cfg.endpoint || '');
+        localStorage.setItem(`rcp_ai_${cfg.provider}_model`, cfg.model || '');
+        if (cfg.apiKey) localStorage.setItem(`rcp_ai_${cfg.provider}_key`, cfg.apiKey);
+      } catch { /* ignore */ }
     }
 
     const RECOMMENDED_MODELS = {
@@ -1951,8 +1957,10 @@
       if ($('desktopLaunchMsg')) $('desktopLaunchMsg').textContent = '';
       setAiTab('direct');
       openModal('aiModal');
-      tryAutoFillLocalModels(cfg.provider);
-      refreshDesktopApps();
+      if (!AI.isHosted()) {
+        tryAutoFillLocalModels(cfg.provider);
+        refreshDesktopApps();
+      }
     });
 
     $('aiProvider').addEventListener('change', () => {
@@ -2016,6 +2024,7 @@
 
     // Desktop AI Apps: detect installed apps, configure MCP, open & give prompt directly
     async function refreshDesktopApps() {
+      if (AI.isHosted()) return;
       const listEl = $('desktopAppsList');
       if (!listEl) return;
       try {
@@ -2098,6 +2107,7 @@
 
     // Claude Desktop: live connection state from the RCP extension's heartbeat
     async function refreshClaudeState() {
+      if (AI.isHosted()) return;
       const box = $('claudeState');
       const card = $('claudeExtCard');
       const btn = $('btnInstallClaude');
@@ -2143,6 +2153,79 @@
           return;
         }
         msg.textContent = 'Claude Desktop is showing the install dialog: click Install. ' + (d.removedOld ? 'The old manual connection was removed. ' : '') + 'This box turns green when Claude is connected.';
+      } catch (err) {
+        msg.style.color = '#fca5a5';
+        msg.textContent = err.message;
+      }
+    });
+
+    // Hosted web fallback: copy Plan PNG + Prompt for external ChatGPT/Claude web tabs and apply pasted JSON
+    $('btnCopyWebPng')?.addEventListener('click', async () => {
+      const msg = $('webExternalMsg');
+      if (!state.hasPlan) {
+        msg.style.color = '#fca5a5';
+        msg.textContent = 'Upload a PDF or Image first.';
+        return;
+      }
+      try {
+        const dataUrl = AI.canvasToPngDataUrl(state.baseCanvas, 1800, true);
+        const W = state.baseCanvas.width || 1, H = state.baseCanvas.height || 1;
+        const k = Math.min(1, 1800 / Math.max(W, H));
+        AI.setLastImageSize(Math.round(W * k), Math.round(H * k));
+        const [hdr, b64] = String(dataUrl).split(',');
+        const mime = (/:(.*?);/.exec(hdr) || [])[1] || 'image/png';
+        const bin = atob(b64);
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+        const blob = new Blob([u8], { type: mime });
+        if (navigator.clipboard && window.ClipboardItem) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          msg.style.color = '#6ee7b7';
+          msg.textContent = 'Plan PNG copied to clipboard — paste it into ChatGPT / Claude.';
+        } else {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = (state.fileName || 'plan') + '-ai.png';
+          a.click();
+          msg.style.color = '#6ee7b7';
+          msg.textContent = 'Downloaded Plan PNG — upload it into ChatGPT / Claude.';
+        }
+      } catch (err) {
+        msg.style.color = '#fca5a5';
+        msg.textContent = err.message || 'Could not copy Plan PNG.';
+      }
+    });
+
+    $('btnCopyWebPrompt')?.addEventListener('click', async () => {
+      const msg = $('webExternalMsg');
+      try {
+        const prompt = AI.buildFloorPlanPrompt(state.ruleSet.roomTypes, state.specMode, state.pdfTextHints);
+        await navigator.clipboard.writeText(prompt);
+        msg.style.color = '#6ee7b7';
+        msg.textContent = 'Prompt copied — paste it into ChatGPT / Claude with the PNG.';
+      } catch (err) {
+        msg.style.color = '#fca5a5';
+        msg.textContent = err.message || 'Could not copy prompt.';
+      }
+    });
+
+    $('btnOpenChatGptWeb')?.addEventListener('click', () => window.open('https://chatgpt.com/', '_blank', 'noopener,noreferrer'));
+    $('btnOpenClaudeWeb')?.addEventListener('click', () => window.open('https://claude.ai/', '_blank', 'noopener,noreferrer'));
+
+    $('btnApplyWebReply')?.addEventListener('click', () => {
+      const msg = $('webExternalMsg');
+      try {
+        if (!state.hasPlan) throw new Error('Upload a PDF or Image first.');
+        const raw = ($('webExternalReply')?.value || '').trim();
+        if (!raw) throw new Error('Paste the JSON reply first.');
+        const W = state.baseCanvas.width || 1, H = state.baseCanvas.height || 1;
+        const k = Math.min(1, 1800 / Math.max(W, H));
+        AI.setLastImageSize(Math.round(W * k), Math.round(H * k));
+        const parsed = AI.parseJsonBlock(raw);
+        const clean = AI.sanitizeFloorPlanResult(parsed, state.ruleSet.roomTypes, state.pdfTextHints);
+        applyAiFloorPlanResult(clean);
+        closeModal('aiModal');
+        runGenerate();
       } catch (err) {
         msg.style.color = '#fca5a5';
         msg.textContent = err.message;
