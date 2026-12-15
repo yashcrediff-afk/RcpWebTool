@@ -3,10 +3,11 @@
   "functions": {
     "api/index.js": {
       "maxDuration": 60,
-      "includeFiles": "{index.html,login.html,styles.css,js/**,vendor/**}"
+      "includeFiles": "{index.html,login.html,styles.css,js/*,vendor/*}"
     }
   },
   "rewrites": [
-    { "source": "/(.*)", "destination": "/api/index" }
+    { "source": "/", "destination": "/api/index?__path=/" },
+    { "source": "/(.*)", "destination": "/api/index?__path=/$1" }
   ]
 }

@@ -561,7 +561,7 @@ const STATIC_ALLOW = /^(index\.html|login\.html|styles\.css|js\/[A-Za-z0-9_.-]+\
 const PUBLIC_STATIC = /^(login\.html|styles\.css|js\/login\.js)$/;
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
-function guardRequest(req, res) {
+function guardRequest(req, res, rawUrl) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -578,7 +578,7 @@ function guardRequest(req, res) {
   if (!ALLOWED_HOSTS.has(hostHdr)) return deny('Blocked: unexpected Host header.');
   const origin = req.headers.origin;
   if (origin && !ALLOWED_ORIGINS.has(origin)) return deny('Blocked: request from another website.');
-  const rawPath = (req.url || '/').split('?')[0];
+  const rawPath = (rawUrl || '/').split('?')[0];
   const isApiOrMutation = rawPath.startsWith('/api/') || (req.method !== 'GET' && req.method !== 'HEAD');
   const site = req.headers['sec-fetch-site'];
   if (isApiOrMutation && site && !['same-origin', 'none'].includes(site)) return deny('Blocked: cross-site request.');
@@ -707,7 +707,8 @@ function forwardRequestOnce(targetUrl, method, headers, bodyStr) {
 }
 
 async function requestHandler(req, res) {
-  const rawUrl = (req.url || '/').split('?')[0];
+  const parsedReq = new URL(req.url || '/', 'http://127.0.0.1');
+  const rawUrl = parsedReq.searchParams.get('__path') || parsedReq.pathname || '/';
   if (rawUrl === '/healthz') {
     sendJson(res, 200, { ok: true });
     return;
@@ -722,7 +723,7 @@ async function requestHandler(req, res) {
     res.end(hostedConfigError);
     return;
   }
-  if (!guardRequest(req, res)) return;
+  if (!guardRequest(req, res, rawUrl)) return;
 
   // ----- hosted mode: login, sessions, no local-machine features -----
   let sessionUser = null;
