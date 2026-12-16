@@ -10,6 +10,7 @@
     { "source": "/mcp/(.*)", "destination": "/api/index?__path=/mcp/$1" },
     { "source": "/healthz", "destination": "/api/index?__path=/healthz" },
     { "source": "/favicon.ico", "destination": "/api/index?__path=/favicon.ico" },
+    { "source": "/.well-known/appspecific/com.chrome.devtools.json", "destination": "/api/index?__path=/.well-known/appspecific/com.chrome.devtools.json" },
     { "source": "/server.js", "destination": "/api/index?__path=/404" },
     { "source": "/package.json", "destination": "/api/index?__path=/404" },
     { "source": "/vercel.json", "destination": "/api/index?__path=/404" },

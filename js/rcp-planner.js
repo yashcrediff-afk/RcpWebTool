@@ -11,8 +11,18 @@
   const BED_SIDE_CLEAR_MM = 250;
   const BED_FOOT_ROW_MM = 550;
   const BED_MIDDLE_SHARE = 0.33;
+  // No two different fittings closer than this (their symbols would overlap on the drawing)
+  const MIN_ANY_GAP_MM = 450;
+  // Spacing the placer aims for between different fittings when the room allows it
+  const GOOD_GAP_MM = 700;
   // Set per room by generateLayout: true when a point sits on (or too close to) a wall line drawn on the plan
   let currentWallTest = null;
+  // Set per room by generateLayout: fittings already placed in other rooms near this one ({ category, point })
+  let currentNeighbours = [];
+  // Set per room by generateLayout: minimum gap between different fittings (0 while retrying in a cramped room)
+  let currentGapMm = 0;
+  // Set by generateLayout: ceiling module (e.g. 100 mm) that light grids and service points are kept on
+  let currentSnapMm = 0;
   const WET_ROOM_TYPES = ['Bathroom', 'Bathroom Pod'];
 
   const Geo = {
@@ -1072,9 +1082,16 @@
             // For multi-zone rooms (e.g. L-shaped Living/KDL wrapping around Balcony/Riser), span one unified
             // rectilinear bounding grid across open bays so lights form clean aligned rows and columns
             let builtCutoutGrid = false;
+            if (!isNarrowCorridor && !isBedRoom) {
+              const chosen = chooseLightGrid(pts, rule, capTarget, maxCap, blockedPolys);
+              if (chosen && chosen.length > 0) {
+                centred = chosen;
+                builtCutoutGrid = true;
+              }
+            }
             const fullW = maxU - minU, fullD = maxV - minV;
             const min2DSpan = 2 * rule.wallOffsetMm + Math.max(rule.minSpacingMm, 900);
-            if (!isNarrowCorridor && !isBedRoom && (useZones.length >= 2 || total / Math.max(areaM2, 0.1) < 0.80) && fullW >= min2DSpan && fullD >= min2DSpan) {
+            if (!builtCutoutGrid && !isNarrowCorridor && !isBedRoom && (useZones.length >= 2 || total / Math.max(areaM2, 0.1) < 0.80) && fullW >= min2DSpan && fullD >= min2DSpan) {
               const fullZ = { u0: minU, v0: minV, u1: maxU, v1: maxV, width: fullW, depth: fullD };
               const baseN = Math.max(capTarget, centredLine(minU, maxU, rule).length * centredLine(minV, maxV, rule).length, 4);
               let bestPts = [];
@@ -1265,6 +1282,106 @@
     return result.concat(topUpCoverage(pts, rule, result, beds));
   }
 
+  // Picks the light grid for a room (any shape, incl. L-shapes around a balcony or riser): tries every
+  // columns x rows split of the room's bounding box and keeps the one that best meets the rules:
+  //  - number of lights close to the lux target (never well over it; up to ~15% under is accepted for a cleaner grid)
+  //  - no bay wider than the rule spacing, and every part of the floor within reach of a light
+  //  - bays close to square, lights not crammed together
+  function chooseLightGrid(pts, rule, target, maxCap, blockedPolys = []) {
+    const angle = Geo.axisAngle(pts);
+    const { toLocal, toWorld } = makeTransform(angle);
+    const local = pts.map(toLocal);
+    const minU = Math.min(...local.map((p) => p.x)), maxU = Math.max(...local.map((p) => p.x));
+    const minV = Math.min(...local.map((p) => p.y)), maxV = Math.max(...local.map((p) => p.y));
+    const lenU = maxU - minU, lenV = maxV - minV;
+    const spacing = Math.max(rule.spacingMm, 600);
+    const minSpc = Math.max(rule.minSpacingMm, 600);
+    const want = Math.max(1, Math.min(target > 0 ? target : Infinity,
+      centredLine(minU, maxU, rule).length * centredLine(minV, maxV, rule).length, maxCap));
+    const goal = target > 0 ? Math.min(target, maxCap) : want;
+    const low = Math.max(1, Math.ceil(goal * 0.85 - 1e-9));
+    const samples = samplePointsInRoom(pts, Math.max(300, Math.min(500, spacing / 6)))
+      .filter((p) => !blockedPolys.some((bp) => Geo.pointInPolygon(p, bp)));
+    const reachOk = spacing * 0.8;
+    const rawLine = (min, max, n) => {
+      const pitch = (max - min) / n;
+      if (n >= 2 && pitch / 2 < rule.wallOffsetMm) {
+        const a = min + rule.wallOffsetMm, b = max - rule.wallOffsetMm;
+        if (b - a < minSpc * (n - 1)) return null;
+        return Array.from({ length: n }, (_, i) => a + ((b - a) * i) / (n - 1));
+      }
+      return Array.from({ length: n }, (_, i) => min + pitch * (i + 0.5));
+    };
+    // On a square ceiling module the gaps between lights are made exactly equal and a multiple of two modules,
+    // so every light AND every bay centre between lights lands on the module
+    const onModule = currentSnapMm > 0 && Math.abs(Math.sin(2 * angle)) < 1e-6;
+    const lineFor = (min, max, n) => {
+      const raw = rawLine(min, max, n);
+      if (!raw || !onModule) return raw;
+      const m = currentSnapMm;
+      const centre = (raw[0] + raw[raw.length - 1]) / 2;
+      if (n === 1) return [Math.round(centre / m) * m];
+      const rawPitch = (raw[raw.length - 1] - raw[0]) / (n - 1);
+      const mod = 2 * m;
+      for (const pitch of [Math.round(rawPitch / mod) * mod, Math.floor(rawPitch / mod) * mod]) {
+        if (pitch < minSpc - EPS) continue;
+        const start = Math.round((centre - (pitch * (n - 1)) / 2) / m) * m;
+        const line = Array.from({ length: n }, (_, i) => start + pitch * i);
+        if (line[0] >= min + rule.wallOffsetMm - WALL_EPS && line[n - 1] <= max - rule.wallOffsetMm + WALL_EPS) return line;
+      }
+      return raw;
+    };
+
+    let best = null;
+    let bestScore = Infinity;
+    const maxN = (len) => Math.max(1, Math.min(16, Math.floor(len / minSpc) + 1));
+    for (let nu = 1; nu <= maxN(lenU); nu++) {
+      const us = lineFor(minU, maxU, nu);
+      if (!us) continue;
+      for (let nv = 1; nv <= maxN(lenV); nv++) {
+        const vs = lineFor(minV, maxV, nv);
+        if (!vs) continue;
+        const kept = [];
+        for (const v of vs) {
+          for (const u of us) {
+            const p = toWorld({ x: u, y: v });
+            if (!Geo.pointInPolygon(p, pts) || Geo.distanceToEdge(p, pts) < rule.wallOffsetMm - WALL_EPS) continue;
+            if (blockedPolys.some((bp) => Geo.pointInPolygon(p, bp))) continue;
+            kept.push(p);
+          }
+        }
+        const n = kept.length;
+        if (n === 0 || n > maxCap) continue;
+        const bu = lenU / nu, bv = lenV / nv;
+        let score = 0;
+        if (n < low) score += 3 * (low - n);
+        if (n > goal) score += 2.5 * (n - goal);
+        score += 0.15 * Math.abs(n - goal);
+        if (bu > spacing * 1.05) score += 8 * (bu / spacing - 1);
+        if (bv > spacing * 1.05) score += 8 * (bv / spacing - 1);
+        if (bu < spacing * 0.5 && nu > 1) score += 3 * (0.5 - bu / spacing);
+        if (bv < spacing * 0.5 && nv > 1) score += 3 * (0.5 - bv / spacing);
+        score += 1.2 * Math.abs(Math.log(Math.max(1, bu) / Math.max(1, bv)));
+        // Dark corners: furthest floor point from its nearest light
+        let worst = 0;
+        for (const sp of samples) {
+          let d = Infinity;
+          for (const k of kept) {
+            const dd = Math.hypot(sp.x - k.x, sp.y - k.y);
+            if (dd < d) d = dd;
+          }
+          if (d > worst) worst = d;
+        }
+        if (worst > reachOk) score += 4 * (worst / reachOk - 1);
+        if (score < bestScore - 1e-9) {
+          bestScore = score;
+          best = kept;
+        }
+      }
+    }
+    return best;
+  }
+
   // Snaps each row and column of ideals as a whole line onto snapGridMm (keeping rows/cols straight)
   function snapWholeLines(ideals, pts, rule, snapGridMm) {
     if (!snapGridMm || snapGridMm <= 0 || ideals.length === 0) return ideals;
@@ -1324,7 +1441,474 @@
       const others = roomPlacedByCat[cat] || [];
       if (others.some((o) => Geo.dist(o, pt) < req - EPS)) return false;
     }
+    if (currentGapMm > 0) {
+      for (const cat of RcpCategory.PlacementOrder) {
+        if (cat === rule.category) continue;
+        if ((roomPlacedByCat[cat] || []).some((o) => Geo.dist(o, pt) < currentGapMm - EPS)) return false;
+      }
+    }
+    // Fittings of neighbouring rooms (shared walls, overlapping traced outlines) must not clash either
+    for (const nb of currentNeighbours) {
+      const d = Geo.dist(nb.point, pt);
+      if (d >= 1200) continue;
+      const need = nb.category === rule.category
+        ? Math.min(rule.minSpacingMm || 0, MIN_ANY_GAP_MM)
+        : Math.max(ruleSet.clearanceBetween(rule.category, nb.category, roomType), currentGapMm);
+      if (d < need - EPS) return false;
+    }
     return true;
+  }
+
+  // Bed frame: local u along the bed (head at headSign * lengthMm / 2), v across it
+  function bedFrame(bed, pts) {
+    const cos = Math.cos(bed.angleRad || 0), sin = Math.sin(bed.angleRad || 0);
+    const local = (p) => {
+      const dx = p.x - bed.centre.x, dy = p.y - bed.centre.y;
+      return { u: dx * cos + dy * sin, v: -dx * sin + dy * cos };
+    };
+    const halfL = (bed.lengthMm || 2000) / 2;
+    const halfW = (bed.widthMm || 1500) / 2;
+    const roomU = pts.map((p) => local(p).u);
+    const spaceBeforeHead = -halfL - Math.min(...roomU);
+    const spaceAfterFoot = Math.max(...roomU) - halfL;
+    // Same head/foot choice as aroundBedPositions: the head is on the side with less open floor
+    const headSign = spaceBeforeHead > spaceAfterFoot + 150 ? 1 : -1;
+    return { local, halfL, halfW, headSign };
+  }
+
+  // True when p is in line with the pillows: over the head third of the bed or between the headboard and the wall
+  function inBedHeadZone(bed, pts, p) {
+    const f = bedFrame(bed, pts);
+    const q = f.local(p);
+    return Math.abs(q.v) <= f.halfW && f.headSign * q.u >= f.halfL * 0.35;
+  }
+
+  // Scored search for diffusers, sprinklers and detectors: picks the clear spot that best balances staying near
+  // the ideal position, lining up with the light grid (rows, columns, bay centres), keeping well away from every
+  // other fitting and keeping off the bed head. Returns null when no clear spot exists within reach.
+  function findBestServiceSpot(ideal, pts, rule, ruleSet, roomType, roomPlacedByCat, beds, snapGridMm, lightLines, blockedPolys, reachMm) {
+    const angle = Geo.axisAngle(pts);
+    const { toLocal, toWorld } = makeTransform(angle);
+    const snap = (p) => (snapGridMm > 0
+      ? { x: Math.round(p.x / snapGridMm) * snapGridMm, y: Math.round(p.y / snapGridMm) * snapGridMm }
+      : Geo.roundPt(p));
+    const local = pts.map(toLocal);
+    const minU = Math.min(...local.map((p) => p.x)), maxU = Math.max(...local.map((p) => p.x));
+    const minV = Math.min(...local.map((p) => p.y)), maxV = Math.max(...local.map((p) => p.y));
+    const reach = Math.max(300, reachMm);
+    let step = snapGridMm > 0 ? snapGridMm : 100;
+    while ((2 * reach) / step > 70) step += snapGridMm > 0 ? snapGridMm : 100;
+
+    // Alignment axes (local coords) with a bonus weight
+    const axesU = [];
+    const axesV = [];
+    if (lightLines) {
+      lightLines.cols.forEach((c) => axesU.push({ c, w: 1 }));
+      lightLines.rows.forEach((c) => axesV.push({ c, w: 1 }));
+      for (let i = 0; i < lightLines.cols.length - 1; i++) axesU.push({ c: (lightLines.cols[i] + lightLines.cols[i + 1]) / 2, w: 1.15 });
+      for (let i = 0; i < lightLines.rows.length - 1; i++) axesV.push({ c: (lightLines.rows[i] + lightLines.rows[i + 1]) / 2, w: 1.15 });
+    } else {
+      const lights = (roomPlacedByCat[RcpCategory.Lights] || []).filter((p) => Geo.dist(p, ideal) <= reachMm + 1500).map(toLocal);
+      lights.forEach((p) => {
+        axesU.push({ c: p.x, w: 0.9 });
+        axesV.push({ c: p.y, w: 0.9 });
+      });
+    }
+    axesU.push({ c: (minU + maxU) / 2, w: 0.7 });
+    axesV.push({ c: (minV + maxV) / 2, w: 0.7 });
+    for (const [cat, arr] of Object.entries(roomPlacedByCat)) {
+      if (cat === RcpCategory.Lights) continue;
+      for (const o of arr) {
+        if (Geo.dist(o, ideal) > reachMm + 1500) continue;
+        const q = toLocal(o);
+        axesU.push({ c: q.x, w: 0.55 });
+        axesV.push({ c: q.y, w: 0.55 });
+      }
+    }
+    // Best matching axis counts fully; every further axis on the same line (e.g. another service's row) adds a little
+    const alignW = (axes, c) => {
+      const hits = axes.filter((a) => Math.abs(a.c - c) <= 60).map((a) => a.w).sort((x, y) => y - x);
+      return hits.length === 0 ? 0 : hits[0] + 0.25 * hits.slice(1).reduce((s, w) => s + w, 0);
+    };
+
+    // Hull of the room's lights: services belong inside the lit grid, not out by the walls
+    const lightLocal = (roomPlacedByCat[RcpCategory.Lights] || []).map(toLocal);
+    const hull = lightLocal.length >= 2
+      ? {
+        u0: Math.min(...lightLocal.map((p) => p.x)) - 400, u1: Math.max(...lightLocal.map((p) => p.x)) + 400,
+        v0: Math.min(...lightLocal.map((p) => p.y)) - 400, v1: Math.max(...lightLocal.map((p) => p.y)) + 400
+      }
+      : null;
+    const li = toLocal(ideal);
+    const seen = new Set();
+    const cands = [];
+    const add = (lp) => {
+      if (Math.hypot(lp.x - li.x, lp.y - li.y) > reach + EPS) return;
+      const w = snap(toWorld(lp));
+      const key = `${w.x},${w.y}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      cands.push(w);
+    };
+    add(li);
+    for (const a of axesU) for (const b of axesV) add({ x: a.c, y: b.c });
+    for (let du = -reach; du <= reach + EPS; du += step) {
+      for (let dv = -reach; dv <= reach + EPS; dv += step) add({ x: li.x + du, y: li.y + dv });
+    }
+
+    // Only fittings that can matter for a spot within reach (keeps big open-plan floors fast)
+    const near = (p) => Geo.dist(p, ideal) <= reach + 1500;
+    const nearPlaced = {};
+    for (const [cat, arr] of Object.entries(roomPlacedByCat)) nearPlaced[cat] = arr.filter(near);
+    const savedNeighbours = currentNeighbours;
+    currentNeighbours = savedNeighbours.filter((n) => near(n.point));
+    const others = Object.values(nearPlaced).flat().concat(currentNeighbours.map((n) => n.point));
+    const baseScore = (c, q) => {
+      let score = -0.5 * Geo.dist(c, ideal);
+      if (others.length > 0) {
+        const minOther = Math.min(...others.map((o) => Geo.dist(o, c)));
+        score += 0.6 * Math.min(minOther, 1200);
+        if (minOther < GOOD_GAP_MM) score -= 2 * (GOOD_GAP_MM - minOther);
+      }
+      if (beds && beds.some((b) => inBedHeadZone(b, pts, c))) score -= 900;
+      if (hull) {
+        const out = Math.max(0, hull.u0 - q.x, q.x - hull.u1) + Math.max(0, hull.v0 - q.y, q.y - hull.v1);
+        score -= 0.5 * out;
+      }
+      const wallD = Geo.distanceToEdge(c, pts);
+      if (wallD < rule.wallOffsetMm + 150) score -= rule.wallOffsetMm + 150 - wallD;
+      return score;
+    };
+
+    let best = null;
+    let bestScore = -Infinity;
+
+    // 1. Grid points of the light layout, best first: centre of a bay between four lights, then the midpoint
+    //    between two lights in a row, then the midpoint between two lights in a column.
+    if (lightLines && (lightLines.cols.length >= 2 || lightLines.rows.length >= 2)) {
+      const cols = lightLines.cols, rows = lightLines.rows;
+      const midCols = cols.slice(1).map((c, i) => (c + cols[i]) / 2);
+      const midRows = rows.slice(1).map((r, i) => (r + rows[i]) / 2);
+      const tiers = [];
+      for (const u of midCols) for (const v of midRows) tiers.push({ u, v, bonus: 1000 });
+      for (const u of midCols) for (const v of rows) tiers.push({ u, v, bonus: 700 });
+      for (const u of cols) for (const v of midRows) tiers.push({ u, v, bonus: 300 });
+      const seenL = new Set();
+      for (const t of tiers) {
+        const c = snap(toWorld({ x: t.u, y: t.v }));
+        const key = `${c.x},${c.y}`;
+        if (seenL.has(key) || Geo.dist(c, ideal) > reach + EPS) continue;
+        seenL.add(key);
+        if (!isClearSpot(c, pts, rule, ruleSet, roomType, nearPlaced, beds, blockedPolys)) continue;
+        const score = t.bonus + baseScore(c, toLocal(c));
+        if (score > bestScore) {
+          bestScore = score;
+          best = c;
+        }
+      }
+      if (best) {
+        currentNeighbours = savedNeighbours;
+        return best;
+      }
+    }
+
+    // 2. Anywhere clear, still preferring light rows / columns / bay lines
+    for (const c of cands) {
+      if (!isClearSpot(c, pts, rule, ruleSet, roomType, nearPlaced, beds, blockedPolys)) continue;
+      const q = toLocal(c);
+      const au = alignW(axesU, q.x);
+      const av = alignW(axesV, q.y);
+      const score = 260 * (au + av) + (au > 0 && av > 0 ? 200 : 0) + baseScore(c, q);
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
+      }
+    }
+    currentNeighbours = savedNeighbours;
+    return best;
+  }
+
+  // Grid points of a light layout for services, best first: bay centre (between four lights), midpoint between
+  // two lights in a row, midpoint between two lights in a column
+  function serviceLatticeNodes(lightLines, toWorld, snap) {
+    const cols = lightLines.cols, rows = lightLines.rows;
+    const midCols = cols.slice(1).map((c, i) => (c + cols[i]) / 2);
+    const midRows = rows.slice(1).map((r, i) => (r + rows[i]) / 2);
+    const out = [];
+    const seen = new Set();
+    const push = (u, v, bonus) => {
+      const pt = snap(toWorld({ x: u, y: v }));
+      const key = `${pt.x},${pt.y}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ pt, bonus });
+    };
+    for (const u of midCols) for (const v of midRows) push(u, v, 1000);
+    for (const u of midCols) for (const v of rows) push(u, v, 700);
+    for (const u of cols) for (const v of midRows) push(u, v, 300);
+    return out;
+  }
+
+  // Places all diffusers, sprinklers and detectors of a room together on the light grid points (instead of one at a
+  // time, where the first fitting can take the spot that boxes the others out). Every rule is still checked.
+  // Returns new points for the given services (same order) or null when the current layout is as good.
+  function refineServicesOnLattice(pts, lights, services, match, ruleSet, roomBeds, snapGridMm, blockedPolys, roomDiag) {
+    if (services.length === 0 || services.length > 7 || lights.length < 2) return null;
+    const angle = Geo.axisAngle(pts);
+    const { toWorld } = makeTransform(angle);
+    const lightLines = buildLightLines(lights, angle);
+    if (!lightLines || (lightLines.cols.length < 2 && lightLines.rows.length < 2)) return null;
+    const snap = (p) => (snapGridMm > 0
+      ? { x: Math.round(p.x / snapGridMm) * snapGridMm, y: Math.round(p.y / snapGridMm) * snapGridMm }
+      : Geo.roundPt(p));
+    const nodes = serviceLatticeNodes(lightLines, toWorld, snap);
+    if (nodes.length === 0) return null;
+
+    const order = services.map((_, i) => i).sort((a, b) =>
+      RcpCategory.PlacementOrder.indexOf(services[a].category) - RcpCategory.PlacementOrder.indexOf(services[b].category));
+    const perCat = {};
+    services.forEach((f) => (perCat[f.category] = (perCat[f.category] || 0) + 1));
+    const base = () => ({ Lights: lights.slice(), Diffusers: [], Sprinklers: [], Detectors: [] });
+    const rules = services.map((f) => match.ruleFor(f.category));
+    if (rules.some((r) => !r)) return null;
+    const cands = services.map((f, i) => {
+      const reach = perCat[f.category] <= 1 ? roomDiag : Math.max(rules[i].maxShiftMm * 2, 1500);
+      return nodes
+        .filter((n) => Geo.dist(n.pt, f.ideal || f.point) <= reach + EPS)
+        .filter((n) => isClearSpot(n.pt, pts, rules[i], ruleSet, match.roomType, base(), roomBeds, blockedPolys));
+    });
+
+    const scoreOf = (assign) => {
+      let total = 0;
+      const all = lights.concat(assign);
+      assign.forEach((p, i) => {
+        const node = nodes.find((n) => Geo.dist(n.pt, p) <= 60);
+        total += node ? node.bonus : 0;
+        total -= 0.25 * Geo.dist(p, services[i].ideal || services[i].point);
+        const minOther = Math.min(...all.filter((q) => q !== p).map((q) => Geo.dist(p, q)));
+        total += 0.6 * Math.min(minOther, 1200);
+        if (minOther < GOOD_GAP_MM) total -= 2 * (GOOD_GAP_MM - minOther);
+        if (roomBeds.some((b) => inBedHeadZone(b, pts, p))) total -= 900;
+      });
+      return total;
+    };
+
+    const current = services.map((f) => f.point);
+    let best = null;
+    let bestScore = scoreOf(current) + 50;
+    const assign = new Array(services.length);
+    const placed = base();
+    const used = new Set();
+    let budget = 200000;
+    const dfs = (k) => {
+      if (budget-- <= 0) return;
+      if (k === order.length) {
+        const sc = scoreOf(assign);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = assign.slice();
+        }
+        return;
+      }
+      const i = order[k];
+      for (const n of cands[i]) {
+        const key = `${n.pt.x},${n.pt.y}`;
+        if (used.has(key)) continue;
+        if (!isClearSpot(n.pt, pts, rules[i], ruleSet, match.roomType, placed, roomBeds, blockedPolys)) continue;
+        used.add(key);
+        placed[services[i].category].push(n.pt);
+        assign[i] = n.pt;
+        dfs(k + 1);
+        placed[services[i].category].pop();
+        used.delete(key);
+      }
+    };
+    if (cands.every((c) => c.length > 0)) dfs(0);
+    return best;
+  }
+
+  // Makes the gaps between light columns (and rows) equal when they differ only slightly (e.g. 1600/1600/1700),
+  // keeping every light legal. Works on local coordinates; returns the new world points (same order).
+  function equalizeLightGaps(pts, rule, ruleSet, roomType, lights, beds, snapGridMm, blockedPolys) {
+    if (lights.length < 3) return lights;
+    const angle = Geo.axisAngle(pts);
+    const { toLocal, toWorld } = makeTransform(angle);
+    const m = snapGridMm > 0 ? snapGridMm : 1;
+    const snap = (p) => (snapGridMm > 0
+      ? { x: Math.round(p.x / snapGridMm) * snapGridMm, y: Math.round(p.y / snapGridMm) * snapGridMm }
+      : Geo.roundPt(p));
+    let local = lights.map(toLocal);
+    let world = lights.slice();
+    const legal = (cand) => {
+      const w = cand.map((q) => snap(toWorld(q)));
+      for (let i = 0; i < w.length; i++) {
+        const others = { Lights: w.filter((_, j) => j !== i), Diffusers: [], Sprinklers: [], Detectors: [] };
+        if (!isClearSpot(w[i], pts, rule, ruleSet, roomType, others, beds, blockedPolys)) return null;
+      }
+      return w;
+    };
+    for (const key of ['x', 'y']) {
+      const lines = uniqueSortedCoords(local.map((q) => q[key]), 60);
+      if (lines.length < 3) continue;
+      const gaps = lines.slice(1).map((v, i) => v - lines[i]);
+      if (Math.max(...gaps) - Math.min(...gaps) < 1 || Math.max(...gaps) - Math.min(...gaps) > Math.max(2 * m, 0.12 * Math.min(...gaps))) continue;
+      const mean = (lines[lines.length - 1] - lines[0]) / (lines.length - 1);
+      const pitches = [...new Set([Math.round(mean / (2 * m)) * 2 * m, Math.round(mean / m) * m])];
+      let done = false;
+      for (const pitch of pitches) {
+        const span = pitch * (lines.length - 1);
+        const centre = (lines[0] + lines[lines.length - 1]) / 2;
+        for (const start of [lines[0], lines[lines.length - 1] - span, Math.round((centre - span / 2) / m) * m]) {
+          const target = lines.map((_, i) => start + pitch * i);
+          const cand = local.map((q) => {
+            const idx = lines.findIndex((l) => Math.abs(l - q[key]) <= 60);
+            return idx < 0 ? q : { ...q, [key]: target[idx] };
+          });
+          const ok = legal(cand);
+          if (ok) {
+            local = cand;
+            world = ok;
+            done = true;
+            break;
+          }
+        }
+        if (done) break;
+      }
+    }
+    return world;
+  }
+
+  // Lights that ended up a little out of line (after wall/bed/snap shifts): pull each near-row and near-column
+  // onto one shared line, as long as every light stays legal. Returns the new points (same order).
+  function straightenLights(pts, rule, ruleSet, roomType, lights, beds, snapGridMm, blockedPolys) {
+    if (lights.length < 2) return lights;
+    const angle = Geo.axisAngle(pts);
+    const { toLocal, toWorld } = makeTransform(angle);
+    const snap = (p) => (snapGridMm > 0
+      ? { x: Math.round(p.x / snapGridMm) * snapGridMm, y: Math.round(p.y / snapGridMm) * snapGridMm }
+      : Geo.roundPt(p));
+    let local = lights.map(toLocal);
+    const legal = (cand) => {
+      const world = cand.map((q) => snap(toWorld(q)));
+      for (let i = 0; i < world.length; i++) {
+        const others = { Lights: world.filter((_, j) => j !== i), Diffusers: [], Sprinklers: [], Detectors: [] };
+        if (!isClearSpot(world[i], pts, rule, ruleSet, roomType, others, beds, blockedPolys)) return null;
+      }
+      return world;
+    };
+    let world = lights.slice();
+    for (const key of ['y', 'x']) {
+      const order = local.map((_, i) => i).sort((a, b) => local[a][key] - local[b][key]);
+      const groups = [];
+      for (const i of order) {
+        const g = groups[groups.length - 1];
+        if (g && local[i][key] - local[g[g.length - 1]][key] <= 150) g.push(i);
+        else groups.push([i]);
+      }
+      for (const g of groups) {
+        const vals = g.map((i) => local[i][key]);
+        if (g.length < 2 || Math.max(...vals) - Math.min(...vals) < 1) continue;
+        // Try each member's coordinate, then the mean; keep the first that leaves every light legal
+        const mean = vals.reduce((s, v) => s + v, 0) / vals.length;
+        const tries = [...new Set([...vals, mean])].sort((a, b) => Math.abs(a - mean) - Math.abs(b - mean));
+        for (const t of tries) {
+          const cand = local.map((q, i) => (g.includes(i) ? { ...q, [key]: t } : q));
+          const ok = legal(cand);
+          if (ok) {
+            local = cand;
+            world = ok;
+            break;
+          }
+        }
+      }
+    }
+    return world;
+  }
+
+  // Narrow or compact rooms (stores, utility cupboards, short corridors): when fittings end up bunched together,
+  // set every fitting out evenly along the room's long centre line instead (light(s) symmetric, all rules kept).
+  function spreadAlongCentreLine(pts, roomFixtures, match, ruleSet, roomBeds, snapGridMm, blockedPolys) {
+    const k = roomFixtures.length;
+    if (k < 2 || k > 6 || roomBeds.length > 0) return null;
+    let currentMin = Infinity;
+    for (let i = 0; i < k; i++) {
+      for (let j = i + 1; j < k; j++) currentMin = Math.min(currentMin, Geo.dist(roomFixtures[i].point, roomFixtures[j].point));
+    }
+    const angle = Geo.axisAngle(pts);
+    const { toLocal, toWorld } = makeTransform(angle);
+    const local = pts.map(toLocal);
+    const minU = Math.min(...local.map((p) => p.x)), maxU = Math.max(...local.map((p) => p.x));
+    const minV = Math.min(...local.map((p) => p.y)), maxV = Math.max(...local.map((p) => p.y));
+    const lenU = maxU - minU, lenV = maxV - minV;
+    const alongU = lenU >= lenV;
+    const narrow = Math.min(lenU, lenV);
+    if (narrow > 2000 && Geo.areaM2(pts) > 6) return null;
+    const lo = alongU ? minU : minV;
+    const len = alongU ? lenU : lenV;
+    const mid = alongU ? (minV + maxV) / 2 : (minU + maxU) / 2;
+    const pitch = len / k;
+    if (pitch < MIN_ANY_GAP_MM) return null;
+    const snap = (p) => (snapGridMm > 0
+      ? { x: Math.round(p.x / snapGridMm) * snapGridMm, y: Math.round(p.y / snapGridMm) * snapGridMm }
+      : Geo.roundPt(p));
+    const slots = Array.from({ length: k }, (_, i) => {
+      const c = lo + pitch * (i + 0.5);
+      return snap(toWorld(alongU ? { x: c, y: mid } : { x: mid, y: c }));
+    });
+
+    const perms = [];
+    const permute = (arr, used) => {
+      if (arr.length === k) {
+        perms.push(arr.slice());
+        return;
+      }
+      for (let i = 0; i < k; i++) {
+        if (used[i]) continue;
+        used[i] = true;
+        arr.push(i);
+        permute(arr, used);
+        arr.pop();
+        used[i] = false;
+      }
+    };
+    permute([], []);
+
+    const centre = (k - 1) / 2;
+    let best = null;
+    let bestScore = Infinity;
+    const seenOrders = new Set();
+    for (const perm of perms) {
+      // perm[i] = slot of fixture i; skip orders that only swap two fittings of the same category
+      const sig = slots.map((_, s) => roomFixtures[perm.indexOf(s)].category).join('|');
+      if (seenOrders.has(sig)) continue;
+      seenOrders.add(sig);
+      const placed = { Lights: [], Diffusers: [], Sprinklers: [], Detectors: [] };
+      let ok = true;
+      for (const cat of RcpCategory.PlacementOrder) {
+        for (let i = 0; i < k && ok; i++) {
+          const fx = roomFixtures[i];
+          if (fx.category !== cat) continue;
+          const rule = match.ruleFor(cat);
+          if (!rule || !isClearSpot(slots[perm[i]], pts, rule, ruleSet, match.roomType, placed, roomBeds, blockedPolys)) ok = false;
+          else placed[cat].push(slots[perm[i]]);
+        }
+        if (!ok) break;
+      }
+      if (!ok) continue;
+      const lightSlots = roomFixtures.map((f, i) => (f.category === RcpCategory.Lights ? perm[i] : null)).filter((s) => s !== null);
+      const lightMean = lightSlots.length ? lightSlots.reduce((s, v) => s + v, 0) / lightSlots.length : centre;
+      const detSlot = roomFixtures.findIndex((f) => f.category === RcpCategory.Detectors);
+      const score = Math.abs(lightMean - centre) * 10 + (detSlot >= 0 ? Math.abs(perm[detSlot] - centre) : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        best = perm;
+      }
+    }
+    if (!best) return null;
+    // Only worth it when the fittings end up clearly further apart than they are now
+    if (currentMin >= GOOD_GAP_MM && pitch < currentMin + 300) return null;
+    if (pitch < currentMin + 150) return null;
+    return roomFixtures.map((_, i) => slots[best[i]]);
   }
 
   // Prefer orderly mid-grid nodes or aligned axis shifts before spiral search
@@ -1433,7 +2017,17 @@
   // In compact rooms (<= 6 m2, e.g. Utility cupboard), spread non-light services to opposing clear corners
   // when centred placement caused a clearance conflict (e.g. 1000 mm Detector <-> Diffuser).
   function spreadCompactRoomServices(pts, match, ruleSet, activeCats, roomBeds, existingLights, ceilingMm, snapGridMm, nextIdRef) {
-    const samples = samplePointsInRoom(pts, 100);
+    const snap = (p) => {
+      if (!snapGridMm || snapGridMm <= 0) return p;
+      return {
+        x: Math.round(p.x / snapGridMm) * snapGridMm,
+        y: Math.round(p.y / snapGridMm) * snapGridMm
+      };
+    };
+    const samples = [...new Map(samplePointsInRoom(pts, 100).map(snap).map((p) => {
+      const point = Geo.roundPt(p);
+      return [`${point.x},${point.y}`, point];
+    })).values()];
     const angle = Geo.axisAngle(pts);
     const { toLocal } = makeTransform(angle);
     const lPts = pts.map(toLocal);
@@ -1537,6 +2131,13 @@
       // In bathrooms/wet rooms, floor tiles and sanitary outlines are on the floor, not ceiling obstacles:
       // keep the extract diffuser centred on the ceiling rather than bumped by CAD tile lines
       currentWallTest = isWetRoom ? null : roomWallTest(pts, options.isOnWall);
+      currentGapMm = MIN_ANY_GAP_MM;
+      currentSnapMm = snapGridMm;
+      const rb = Geo.bounds(pts);
+      currentNeighbours = fixtures
+        .filter((f) => f.roomId !== room.id)
+        .filter((f) => f.point.x >= rb.minX - 1200 && f.point.x <= rb.maxX + 1200 && f.point.y >= rb.minY - 1200 && f.point.y <= rb.maxY + 1200)
+        .map((f) => ({ category: f.category, point: f.point }));
       const axisAngle = Geo.axisAngle(pts);
       const isMainBedroom = room.id === mainBedroomId;
       const specNotes = ApartmentSpecs ? ApartmentSpecs.roomNotes(specMode, match.roomType, room.name, isMainBedroom) : [];
@@ -1564,6 +2165,14 @@
           let ideals = idealPositions(pts, rule, roomBeds, match, roomLights, effectiveAreaM2, blockedPolys);
           if (category === RcpCategory.Lights) {
             ideals = linesOffWalls(pts, rule, ideals, roomBeds);
+            // Bedroom: never put a downlight in line with the pillows (over the bed head or behind the headboard).
+            // Use the symmetric layout around the bed instead: one pair beside the bed, one pair past the foot.
+            if (roomBeds.length === 1 && ideals.some((p) => inBedHeadZone(roomBeds[0], pts, p))) {
+              const around = aroundBedPositions(pts, rule, roomBeds);
+              if (around && around.length >= Math.min(4, ideals.length) && !around.some((p) => inBedHeadZone(roomBeds[0], pts, p))) {
+                ideals = around;
+              }
+            }
           }
           const isBedroomRoom = roomBeds.length > 0 || match.isBedroom;
           if (snapGridMm > 0 && !isBedroomRoom) {
@@ -1579,7 +2188,20 @@
             if (rule.maxPerRoom > 0 && roomPlacedByCat[category].length >= rule.maxPerRoom) break;
             // Drop ideals whose grid location sits inside an overlapping sub-room rather than shifting them awkwardly into adjacent aisles
             if (blockedPolys.some((bp) => Geo.pointInPolygon(ideal, bp))) continue;
-            const placed = findNearestClearSpot(
+            let placed = null;
+            if (category !== RcpCategory.Lights) {
+              const roomDiag = Math.hypot(rb.maxX - rb.minX, rb.maxY - rb.minY);
+              const reach = expected <= 1 ? roomDiag : Math.max(rule.maxShiftMm * 2, 1500);
+              let spot = findBestServiceSpot(ideal, pts, rule, ruleSet, match.roomType, roomPlacedByCat, roomBeds, snapGridMm, lightLines, blockedPolys, reach);
+              if (!spot) {
+                // Cramped room: keep every rule from the rules table but drop the extra symbol gap
+                currentGapMm = 0;
+                spot = findBestServiceSpot(ideal, pts, rule, ruleSet, match.roomType, roomPlacedByCat, roomBeds, snapGridMm, lightLines, blockedPolys, reach);
+                currentGapMm = MIN_ANY_GAP_MM;
+              }
+              if (spot) placed = { point: spot, shifted: Geo.dist(spot, ideal) > 1, clear: true };
+            }
+            if (!placed) placed = findNearestClearSpot(
               ideal,
               pts,
               rule,
@@ -1621,11 +2243,53 @@
             roomFixtures.push(fx);
             fixtures.push(fx);
           }
+          if (category === RcpCategory.Lights && roomPlacedByCat.Lights.length >= 2) {
+            const lightFx = roomFixtures.filter((f) => f.category === RcpCategory.Lights);
+            let straight = straightenLights(pts, rule, ruleSet, match.roomType, lightFx.map((f) => f.point), roomBeds, snapGridMm, blockedPolys);
+            straight = equalizeLightGaps(pts, rule, ruleSet, match.roomType, straight, roomBeds, snapGridMm, blockedPolys);
+            lightFx.forEach((f, i) => {
+              f.point = straight[i];
+              f.shiftMm = Math.round(Geo.dist(f.point, f.ideal));
+            });
+            roomPlacedByCat.Lights = straight.slice();
+          }
           if (
             category !== RcpCategory.Lights &&
             roomFixtures.filter((f) => f.category === category).length < expected
           ) {
             hasUnplacedMep = true;
+          }
+        }
+
+        // Re-place all services of the room together on the light grid points when that gives a cleaner layout
+        if (!hasUnplacedMep) {
+          const lightPts = roomFixtures.filter((f) => f.category === RcpCategory.Lights).map((f) => f.point);
+          const services = roomFixtures.filter((f) => f.category !== RcpCategory.Lights);
+          const refined = refineServicesOnLattice(pts, lightPts, services, match, ruleSet, roomBeds, snapGridMm, blockedPolys,
+            Math.hypot(rb.maxX - rb.minX, rb.maxY - rb.minY));
+          if (refined) {
+            services.forEach((f, i) => {
+              f.point = refined[i];
+              f.shiftMm = Math.round(Geo.dist(f.point, f.ideal));
+            });
+            for (const cat of RcpCategory.PlacementOrder) {
+              roomPlacedByCat[cat] = roomFixtures.filter((f) => f.category === cat).map((f) => f.point);
+            }
+          }
+        }
+
+        // Narrow/compact room with bunched fittings: set them out evenly on the long centre line
+        if (!hasUnplacedMep) {
+          const line = spreadAlongCentreLine(pts, roomFixtures, match, ruleSet, roomBeds, snapGridMm, blockedPolys);
+          if (line) {
+            roomFixtures.forEach((fx, i) => {
+              fx.point = line[i];
+              fx.ideal = line[i];
+              fx.shiftMm = 0;
+            });
+            for (const cat of RcpCategory.PlacementOrder) {
+              roomPlacedByCat[cat] = roomFixtures.filter((f) => f.category === cat).map((f) => f.point);
+            }
           }
         }
 
@@ -1709,6 +2373,10 @@
       for (const rr of roomResults) rr.fixtures = rr.fixtures.filter((f) => !inWet(f));
     }
 
+    currentWallTest = null;
+    currentNeighbours = [];
+    currentGapMm = 0;
+    currentSnapMm = 0;
     const issues = checkLayout(rooms, beds, fixtures, ruleSet, options.isOnWall);
     for (const unplaced of unplacedFixtures.values()) {
       const count = unplaced.missingCount || 1;
@@ -1816,6 +2484,17 @@
           }
           if (a.category !== b.category) {
             const cRow = ruleSet.clearanceRow(a.category, b.category, match.roomType);
+            if (!cRow && d < MIN_ANY_GAP_MM - EPS) {
+              issues.push({
+                severity: 'Warning',
+                kind: 'Overlap',
+                roomId: room.id,
+                roomName: room.name || room.id,
+                category: a.category,
+                fixtureId: a.id,
+                message: `${RcpCategory.singular(a.category)} and ${RcpCategory.singular(b.category)} are only ${Math.round(d)} mm apart, so their symbols overlap (keep at least ${MIN_ANY_GAP_MM} mm).`
+              });
+            }
             if (cRow && d < cRow.minDistanceMm - EPS) {
               issues.push({
                 severity: 'Error',
@@ -1845,6 +2524,28 @@
             message: `No lights could be placed (${areaM2.toFixed(1)} m² needs ~${need}). Check room size or wall clearances.`
           });
         }
+      }
+    }
+
+    // Fittings of different rooms on top of each other (usually overlapping room outlines)
+    const roomName = new Map(rooms.map((r) => [r.id, r.name || r.id]));
+    const sorted = fixtures.filter((f) => f.roomId != null).slice().sort((p, q) => p.point.x - q.point.x);
+    for (let i = 0; i < sorted.length; i++) {
+      const a = sorted[i];
+      for (let j = i + 1; j < sorted.length && sorted[j].point.x - a.point.x < MIN_ANY_GAP_MM; j++) {
+        const b = sorted[j];
+        if (a.roomId === b.roomId) continue;
+        const d = Geo.dist(a.point, b.point);
+        if (d >= MIN_ANY_GAP_MM - EPS) continue;
+        issues.push({
+          severity: 'Warning',
+          kind: 'Overlap',
+          roomId: a.roomId,
+          roomName: roomName.get(a.roomId) || a.roomId,
+          category: a.category,
+          fixtureId: a.id,
+          message: `${RcpCategory.singular(a.category)} is ${Math.round(d)} mm from a ${RcpCategory.singular(b.category)} of "${roomName.get(b.roomId) || b.roomId}". Check that the room outlines do not overlap.`
+        });
       }
     }
 

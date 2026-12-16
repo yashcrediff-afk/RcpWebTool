@@ -969,7 +969,8 @@ async function requestHandler(req, res) {
     sendJson(res, 200, { ok: true });
     return;
   }
-  if (rawUrl === '/favicon.ico') {
+  // No icon, and nothing for Chrome DevTools' automatic workspace probe: answer "no content" instead of a 404
+  if (rawUrl === '/favicon.ico' || rawUrl === '/.well-known/appspecific/com.chrome.devtools.json') {
     res.writeHead(204);
     res.end();
     return;

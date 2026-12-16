@@ -18,7 +18,7 @@
 
     mmPerPx: 10,
     ceilingMm: 2600,
-    snapGridMm: 0,
+    snapGridMm: 100,
     specMode: 'standard',
 
     // Stored in baseCanvas pixel coordinates so changing scale keeps walls aligned
@@ -1801,7 +1801,7 @@
         if (data.rulesCsv) state.ruleSet = Rules.parseRulesCsv(data.rulesCsv, 'project-rules.csv');
         if (data.mmPerPx > 0) state.mmPerPx = data.mmPerPx;
         if (data.ceilingMm > 0) { state.ceilingMm = data.ceilingMm; $('inpCeilingMm').value = data.ceilingMm; }
-        state.snapGridMm = data.snapGridMm || 0;
+        state.snapGridMm = Number(data.snapGridMm) > 0 ? Number(data.snapGridMm) : 100;
         $('selSnapMm').value = String(state.snapGridMm);
         state.rooms = Array.isArray(data.rooms) ? data.rooms : [];
         state.beds = Array.isArray(data.beds) ? data.beds : [];
