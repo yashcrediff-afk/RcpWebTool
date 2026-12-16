@@ -346,3 +346,24 @@ test('with the real scale the apartment gets real areas and the matching fitting
   assert.equal(count(est.mmPerPx), count(truePx));
   assert.notEqual(count(25), count(truePx), 'a guessed scale gives different counts');
 });
+
+test('lights a small living room as a 2 x 2 rectangle, not one row along the walls (as the Revit add-in)', () => {
+  const room = rectangleRoom('small-living', 'Living', 3600, 3300);
+  const result = Planner.generateLayout([room], [], rules);
+  const lights = result.fixtures.filter((f) => f.category === 'Lights');
+  assert.equal(lights.length, 4);
+  const xs = [...new Set(lights.map((f) => Math.round(f.point.x)))];
+  const ys = [...new Set(lights.map((f) => Math.round(f.point.y)))];
+  assert.equal(xs.length, 2);
+  assert.equal(ys.length, 2);
+  for (const cat of ['Diffusers', 'Sprinklers', 'Detectors']) {
+    assert.equal(result.fixtures.filter((f) => f.category === cat).length, 1, cat);
+  }
+});
+
+test('completes a long living room to a 3 x 2 rectangle rather than 5 lights in one row', () => {
+  const room = rectangleRoom('long-living', 'Living', 6000, 3200);
+  const lights = Planner.generateLayout([room], [], rules).fixtures.filter((f) => f.category === 'Lights');
+  assert.equal(lights.length, 6);
+  assert.equal(new Set(lights.map((f) => Math.round(f.point.y))).size, 2);
+});

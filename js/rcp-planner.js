@@ -1297,9 +1297,11 @@
     const lenU = maxU - minU, lenV = maxV - minV;
     const spacing = Math.max(rule.spacingMm, 600);
     const minSpc = Math.max(rule.minSpacingMm, 600);
-    const want = Math.max(1, Math.min(target > 0 ? target : Infinity,
-      centredLine(minU, maxU, rule).length * centredLine(minV, maxV, rule).length, maxCap));
-    const goal = target > 0 ? Math.min(target, maxCap) : want;
+    // As the Revit add-in (Planner.CentredGridPositions): what the spacing needs, and at least what the lumen method
+    // needs. A lux target lower than the spacing count must not leave a bay wider than the spacing (3 lights in one
+    // row along a 3.3 m deep living room); the spacing count then sets the grid (2 x 2).
+    const spacingCount = centredLine(minU, maxU, rule).length * centredLine(minV, maxV, rule).length;
+    const goal = Math.min(maxCap, Math.max(target > 0 ? target : 0, spacingCount, 1));
     const low = Math.max(1, Math.ceil(goal * 0.85 - 1e-9));
     const samples = samplePointsInRoom(pts, Math.max(300, Math.min(500, spacing / 6)))
       .filter((p) => !blockedPolys.some((bp) => Geo.pointInPolygon(p, bp)));
@@ -1356,7 +1358,7 @@
         const bu = lenU / nu, bv = lenV / nv;
         let score = 0;
         if (n < low) score += 3 * (low - n);
-        if (n > goal) score += 2.5 * (n - goal);
+        if (n > goal) score += (n - goal <= 1 ? 0.6 : 2.5 * (n - goal) - 1.9);
         score += 0.15 * Math.abs(n - goal);
         if (bu > spacing * 1.05) score += 8 * (bu / spacing - 1);
         if (bv > spacing * 1.05) score += 8 * (bv / spacing - 1);
