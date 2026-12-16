@@ -7,7 +7,7 @@ const zlib = require('zlib');
 
 const ROOT = __dirname;
 const OUT = path.join(ROOT, 'Crediff-RCP.mcpb');
-const VERSION = '1.3.4';
+const VERSION = '1.3.5';
 
 const FILES = [
   'mcp-server.js', 'mcp-tools.js', 'server.js', 'index.html', 'login.html', 'styles.css',

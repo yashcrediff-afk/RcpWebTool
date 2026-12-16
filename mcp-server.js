@@ -97,18 +97,26 @@ async function ensureServerInner() {
   await startServer();
 }
 
-async function requirePage({ needPlan = true } = {}) {
+// This connector drives the Crediff RCP tool on THIS PC only. A plan open on the live website is reached through
+// the live connector link (website: AI Detect > External AI Apps), not through this extension.
+const LIVE_SITE = process.env.RCP_LIVE_SITE || 'https://rcp-web-tool.vercel.app';
+const LIVE_HINT = `If the plan is open on the live website (${LIVE_SITE}), this PC connector cannot reach it: ` +
+  'use the Crediff RCP live connector instead (on the website: AI Detect > External AI Apps > "Your personal connector link", added in Claude as a custom connector) and turn off the Crediff RCP extension in Claude Desktop (Settings > Extensions).';
+
+async function requirePage({ needPlan = true, openIfMissing = false } = {}) {
   await ensureServer();
   let st = await call('GET', '/api/bridge/status');
   if (!st.pageConnected) {
-    openBrowser(BASE); // open the tool for the user automatically
-    for (let i = 0; i < 25 && !st.pageConnected; i++) {
+    // Only open a browser tab when the user asked to open a plan file; otherwise just wait briefly for a tab
+    if (openIfMissing) openBrowser(BASE);
+    for (let i = 0; i < (openIfMissing ? 25 : 4) && !st.pageConnected; i++) {
       await sleep(1000);
       st = await call('GET', '/api/bridge/status');
     }
   }
   if (!st.pageConnected) {
-    throw new Error('The RCP Web Tool page did not open. Open ' + BASE + ' in your browser and try again.');
+    throw new Error('The Crediff RCP tool is not open on this PC (' + BASE + '). ' + LIVE_HINT +
+      ' To work on this PC instead, open ' + BASE + ' and load the plan, or give the full path of the plan file (rcp_open_plan).');
   }
   // After a server restart the open page sends its plan again within a few seconds: wait for it
   for (let i = 0; i < 20 && needPlan && !st.hasPlan; i++) {
@@ -116,13 +124,14 @@ async function requirePage({ needPlan = true } = {}) {
     st = await call('GET', '/api/bridge/status');
   }
   if (needPlan && !st.hasPlan) {
-    throw new Error('No plan is loaded in the Crediff RCP page (' + BASE + '). If a plan shows on screen, press Ctrl+F5 on that page and load the plan again; otherwise click "Upload PDF / Image" there, or use rcp_open_plan with the full path of the PDF/image.');
+    throw new Error('No plan is loaded in the Crediff RCP tool on this PC (' + BASE + '). ' + LIVE_HINT +
+      ' To work on this PC: if a plan shows at ' + BASE + ', press Ctrl+F5 there and load it again; otherwise click "Upload PDF / Image" there, or use rcp_open_plan with the full path of the PDF/image.');
   }
   return st;
 }
 
 async function runCommand(type, payload, waitMs = 90000, needPlan = true) {
-  await requirePage({ needPlan });
+  await requirePage({ needPlan, openIfMissing: type === 'loadFile' });
   const { id } = await call('POST', '/api/bridge/command', { type, payload });
   const r = await call('GET', `/api/bridge/result?id=${id}&wait=${waitMs}`, null, waitMs + 5000);
   if (r.timeout) throw new Error('The page did not answer in time. Is the RCP Web Tool tab open and visible?');

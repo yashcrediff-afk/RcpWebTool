@@ -31,7 +31,7 @@ const BED_SCHEMA = {
 function toolList(mode) {
   const where = mode === 'live'
     ? 'Crediff RCP web app open in the user\'s browser (NOT Revit).'
-    : 'Crediff RCP Web Tool (the browser app at 127.0.0.1:4173, NOT Revit).';
+    : 'Crediff RCP Web Tool on THIS PC (the browser app at 127.0.0.1:4173, NOT Revit; a plan open on the live website is reached through the Crediff RCP live connector instead).';
   const tools = [];
   if (mode !== 'live') {
     tools.push({
@@ -171,7 +171,9 @@ function initializeResult(params, mode) {
   return {
     protocolVersion: SUPPORTED_PROTOCOLS.includes(asked) ? asked : SUPPORTED_PROTOCOLS[0],
     capabilities: { tools: { listChanged: false } },
-    serverInfo: { name: 'crediff-rcp-web', title: 'Crediff RCP', version: '1.3.0' },
+    serverInfo: mode === 'live'
+      ? { name: 'crediff-rcp-web', title: 'Crediff RCP (live website)', version: '1.3.4' }
+      : { name: 'crediff-rcp-pc', title: 'Crediff RCP (this PC)', version: '1.3.4' },
     instructions: instructions(mode)
   };
 }
