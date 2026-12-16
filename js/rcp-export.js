@@ -266,10 +266,10 @@
         ctx.stroke();
 
         const b = CrediffRcp.Planner.Geo.bounds(room.polygonMm);
-        const area = CrediffRcp.Planner.Geo.areaM2(room.polygonMm);
         const roomW = (b.maxX - b.minX) * pxPerMm;
         ctx.font = '600 11px sans-serif';
-        let label = `${room.name || 'Room'} (${area.toFixed(1)} m²)`;
+        // Room name only on the exported plan
+        let label = room.name || 'Room';
         if (ctx.measureText(label).width > roomW - 12) label = room.name || 'Room';
         const tw = Math.min(roomW - 10, ctx.measureText(label).width);
         const lx = b.minX * pxPerMm + 6;

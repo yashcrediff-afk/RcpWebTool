@@ -408,7 +408,8 @@
     const spaceBeforeHead = headRaw - Math.min(...roomLocalU);
     const spaceAfterFoot = Math.max(...roomLocalU) - footRaw;
     // Place foot row on whichever side of the bed has more open floor inside the room (handles mirrored left/right beds)
-    const flipU = spaceBeforeHead > spaceAfterFoot + 150;
+    const givenHead = headSignFromSide(main);
+    const flipU = givenHead != null ? givenHead > 0 : spaceBeforeHead > spaceAfterFoot + 150;
     const head = flipU ? footRaw : headRaw;
     const foot = flipU ? headRaw : footRaw;
     const dirU = flipU ? -1 : 1;
@@ -1459,6 +1460,20 @@
     return true;
   }
 
+  // Head end from the bed's headSide ('top'/'bottom'/'left'/'right' on the plan), in the bed's own u axis:
+  // -1 = head at the low-u end, +1 = high-u end, null = unknown
+  function headSignFromSide(bed) {
+    const side = String((bed && bed.headSide) || '').toLowerCase();
+    if (!side) return null;
+    const a = bed.angleRad || 0;
+    const ux = Math.cos(a), uy = Math.sin(a);
+    const dir = { left: [-1, 0], right: [1, 0], top: [0, -1], bottom: [0, 1] }[side];
+    if (!dir) return null;
+    const dot = dir[0] * ux + dir[1] * uy;
+    if (Math.abs(dot) < 0.5) return null; // headSide across the bed's length: ignore
+    return dot > 0 ? 1 : -1;
+  }
+
   // Bed frame: local u along the bed (head at headSign * lengthMm / 2), v across it
   function bedFrame(bed, pts) {
     const cos = Math.cos(bed.angleRad || 0), sin = Math.sin(bed.angleRad || 0);
@@ -1471,8 +1486,9 @@
     const roomU = pts.map((p) => local(p).u);
     const spaceBeforeHead = -halfL - Math.min(...roomU);
     const spaceAfterFoot = Math.max(...roomU) - halfL;
-    // Same head/foot choice as aroundBedPositions: the head is on the side with less open floor
-    const headSign = spaceBeforeHead > spaceAfterFoot + 150 ? 1 : -1;
+    // Head end as given by the bed's headSide, else the side with less open floor (same as aroundBedPositions)
+    const given = headSignFromSide(bed);
+    const headSign = given != null ? given : spaceBeforeHead > spaceAfterFoot + 150 ? 1 : -1;
     return { local, halfL, halfW, headSign };
   }
 
@@ -2552,8 +2568,50 @@
     return issues;
   }
 
+  // ---------- Real scale from the room areas written on the drawing ----------
+  // Every number with an area unit in a text: "24.2 m²", "24,2m2", "12.5 sq m", "260 sq ft" -> m2
+  function parseAreaLabelsM2(text) {
+    const out = [];
+    const t = String(text || '');
+    const m2 = /(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:m²|m2|m\^2|sq\.?\s*m(?:etres?|eters?)?\b|sqm\b)/gi;
+    const ft2 = /(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:ft²|ft2|sq\.?\s*ft\b|sqft\b|sf\b)/gi;
+    let m;
+    while ((m = m2.exec(t))) out.push(Number(m[1].replace(',', '.')));
+    while ((m = ft2.exec(t))) out.push(Number(m[1].replace(',', '.')) * 0.092903);
+    return out.filter((v) => v >= 0.5 && v <= 2000);
+  }
+
+  // samples: [{ areaPx, labelsM2: [..] }] (room outline area in plan px2 and the areas written inside it).
+  // Each label gives mm/px = sqrt(m2 * 1e6 / areaPx). Returns the agreed scale, or null when the drawing has
+  // no area labels or they disagree. One room alone is accepted only when nothing else is known (single: true).
+  function scaleFromAreaLabels(samples) {
+    const perRoom = [];
+    for (const s of samples || []) {
+      if (!(s.areaPx > 0)) continue;
+      const ests = (s.labelsM2 || []).filter((a) => a > 0).map((a) => Math.sqrt((a * 1e6) / s.areaPx));
+      if (ests.length) perRoom.push(ests);
+    }
+    if (perRoom.length === 0) return null;
+    const all = perRoom.flat().sort((a, b) => a - b);
+    // Pick the estimate that the most rooms agree with (within 6 %)
+    let best = null;
+    for (const c of all) {
+      const agree = perRoom.map((ests) => ests.find((e) => Math.abs(e / c - 1) <= 0.06)).filter((e) => e != null);
+      if (!best || agree.length > best.agree.length) best = { agree };
+    }
+    const n = best.agree.length;
+    if (perRoom.length >= 2 && n < 2) return null; // labels contradict each other: do not trust them
+    if (perRoom.length >= 3 && n < Math.ceil(perRoom.length / 2)) return null;
+    const sorted = best.agree.slice().sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    const mmPerPx = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    return { mmPerPx, rooms: n, roomsWithLabels: perRoom.length, single: n === 1 };
+  }
+
   CrediffRcp.Planner = {
     Geo,
+    parseAreaLabelsM2,
+    scaleFromAreaLabels,
     generateLayout,
     checkLayout,
     pointOverBed

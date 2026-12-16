@@ -92,3 +92,39 @@ test('live MCP endpoint initializes and advertises the hosted RCP tools', async 
     ['rcp_get_plan', 'rcp_place_rooms', 'rcp_get_status', 'rcp_export', 'rcp_clear']
   );
 });
+
+// Like callHandler, but resolves when the response is actually sent (long polls answer later)
+function callUntilEnd(method, url, body) {
+  return new Promise((resolve, reject) => {
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+    req.method = method;
+    req.url = url;
+    req.headers = { host: `127.0.0.1:${process.env.PORT || 4173}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) };
+    const res = {
+      statusCode: 200, headers: {}, body: '',
+      setHeader(n, v) { this.headers[n] = v; },
+      writeHead(code, h = {}) { this.statusCode = code; Object.assign(this.headers, h); },
+      end(data = '') { this.body += data; resolve({ statusCode: this.statusCode, body: this.body ? JSON.parse(this.body) : null }); }
+    };
+    requestHandler(req, res).catch(reject);
+  });
+}
+
+test('a restarted server asks the page to send its plan again, but lets a page without a plan wait', async () => {
+  const start = Date.now();
+  const withPlan = await callUntilEnd('GET', '/api/bridge/poll?wait=5000&clientId=t1&has=1');
+  assert.equal(withPlan.statusCode, 200);
+  assert.equal(withPlan.body.hasPlan, false);
+  assert.ok(Date.now() - start < 1000, 'page with a plan must be told at once');
+
+  const t0 = Date.now();
+  const noPlan = await callUntilEnd('GET', '/api/bridge/poll?wait=300&clientId=t2&has=0');
+  assert.equal(noPlan.body.hasPlan, false);
+  assert.ok(Date.now() - t0 >= 250, 'page without a plan keeps long-polling (no busy loop)');
+
+  await callUntilEnd('POST', '/api/bridge/plan', { clientId: 't1', name: 'plan', png: 'data:image/png;base64,AA' });
+  const status = await callUntilEnd('GET', '/api/bridge/status');
+  assert.equal(status.body.hasPlan, true);
+  const after = await callUntilEnd('GET', '/api/bridge/poll?wait=300&clientId=t1&has=1');
+  assert.equal(after.body.hasPlan, true);
+});

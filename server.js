@@ -445,7 +445,7 @@ function readJsonBody(req) {
   });
 }
 
-const BUILD = 'rcp-2026-12-15n';
+const BUILD = 'rcp-2026-12-16a';
 // Detects when server.js on disk is newer than the code this process is running.
 function fileHash(f) {
   try { return crypto.createHash('sha1').update(fs.readFileSync(f)).digest('hex'); } catch { return ''; }
@@ -481,7 +481,7 @@ function bridgeDeliver() {
     if (idx < 0) idx = bridge.pollWaiters.length - 1;
     const [w] = bridge.pollWaiters.splice(idx, 1);
     clearTimeout(w.timer);
-    sendJson(w.res, 200, { command: bridge.queue.shift() });
+    sendJson(w.res, 200, { command: bridge.queue.shift(), hasPlan: !!bridge.plan });
   }
 }
 
@@ -530,7 +530,7 @@ async function handleBridge(req, res, rawUrl) {
         if (bridge.pollWaiters[i].clientId === clientId) {
           const old = bridge.pollWaiters.splice(i, 1)[0];
           clearTimeout(old.timer);
-          try { sendJson(old.res, 200, {}); } catch { /* ignore */ }
+          try { sendJson(old.res, 200, { hasPlan: !!bridge.plan }); } catch { /* ignore */ }
         }
       }
     }
@@ -538,13 +538,24 @@ async function handleBridge(req, res, rawUrl) {
     waiter.timer = setTimeout(() => {
       bridge.pollWaiters = bridge.pollWaiters.filter((x) => x !== waiter);
       bridge.lastPoll = Date.now();
-      sendJson(res, 200, {});
+      sendJson(res, 200, { hasPlan: !!bridge.plan });
     }, wait);
     req.on('close', () => {
       clearTimeout(waiter.timer);
       bridge.pollWaiters = bridge.pollWaiters.filter((x) => x !== waiter);
     });
     bridge.pollWaiters.push(waiter);
+    // A restarted server has no plan but the page still shows one: tell the page right away so it sends it again
+    if (!bridge.plan && u.searchParams.get('has') === '1') {
+      bridge.pollWaiters = bridge.pollWaiters.filter((x) => x !== waiter);
+      clearTimeout(waiter.timer);
+      if (bridge.queue.length > 0) {
+        sendJson(res, 200, { command: bridge.queue.shift(), hasPlan: false });
+      } else {
+        sendJson(res, 200, { hasPlan: false });
+      }
+      return true;
+    }
     bridgeDeliver();
     return true;
   }

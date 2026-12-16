@@ -283,3 +283,66 @@ test('keeps light gaps equal and puts every service on a light grid point', () =
     }
   }
 });
+
+test('uses the head side given for the bed to keep lights off the pillows', () => {
+  // Bed in the middle of the room, equal space at both ends: only headSide says where the head is
+  const room = rectangleRoom('bed-head', 'Bedroom', 4000, 5200);
+  for (const headSide of ['top', 'bottom']) {
+    const bed = { centre: { x: 2000, y: 2600 }, lengthMm: 2000, widthMm: 1600, angleRad: Math.PI / 2, headSide };
+    const result = Planner.generateLayout([room], [bed], rules, { snapGridMm: 100 });
+    const lights = result.fixtures.filter((f) => f.category === 'Lights');
+    const headY = headSide === 'top' ? 1600 : 3600;
+    const towardsHead = headSide === 'top' ? -1 : 1;
+    assert.ok(lights.length >= 2);
+    // No light in line with the pillows: within the bed width and beyond the head third of the bed
+    assert.ok(lights.every((f) =>
+      !(Math.abs(f.point.x - 2000) <= 800 && towardsHead * (f.point.y - headY) >= -650)
+    ), `${headSide}: ${lights.map((f) => f.point.x + ',' + f.point.y).join(' ')}`);
+  }
+});
+
+test('reads room areas written on a drawing in m2 and sq ft', () => {
+  assert.deepEqual(Planner.parseAreaLabelsM2('Bedroom 1 24.2 m² Hall 17,5m2 Store 3.8 sq m'), [24.2, 17.5, 3.8]);
+  const ft = Planner.parseAreaLabelsM2('Living 260 sq ft');
+  assert.equal(ft.length, 1);
+  assert.ok(Math.abs(ft[0] - 24.15) < 0.01);
+  assert.deepEqual(Planner.parseAreaLabelsM2('Bedroom 1  3600  1:100'), []);
+});
+
+test('finds the real scale from the areas written in the rooms and ignores a wrong label', () => {
+  // True scale 34 mm/px; room outline areas in px2
+  const px = (m2) => (m2 * 1e6) / (34 * 34);
+  const est = Planner.scaleFromAreaLabels([
+    { areaPx: px(24.2), labelsM2: [24.2] },
+    { areaPx: px(17.5), labelsM2: [17.5] },
+    { areaPx: px(30.9), labelsM2: [30.9] },
+    { areaPx: px(5.0), labelsM2: [9.0] } // typo on the drawing
+  ]);
+  assert.ok(Math.abs(est.mmPerPx - 34) < 0.01);
+  assert.equal(est.rooms, 3);
+
+  // Two labels that contradict each other: no scale
+  assert.equal(Planner.scaleFromAreaLabels([{ areaPx: px(10), labelsM2: [10] }, { areaPx: px(10), labelsM2: [20] }]), null);
+  // No labels at all: no scale
+  assert.equal(Planner.scaleFromAreaLabels([{ areaPx: px(10), labelsM2: [] }]), null);
+});
+
+test('with the real scale the apartment gets real areas and the matching fitting counts', () => {
+  // Same plan traced in screen px (34 mm/px), placed once with a guessed scale and once with the label scale
+  const { rooms, beds } = apartmentPlan();
+  const truePx = 34;
+  const asPx = rooms.map((r) => r.polygonMm.map((p) => ({ x: p.x / truePx, y: p.y / truePx })));
+  const labels = { 'Bedroom 1': 24.2, 'Hall': 17.5, 'Open Plan K/D/L': 30.9 };
+  const est = Planner.scaleFromAreaLabels(rooms.map((r, i) => ({
+    areaPx: Math.abs(Planner.Geo.polygonAreaSigned(asPx[i])),
+    labelsM2: labels[r.name] ? [labels[r.name]] : []
+  })));
+  const atScale = (s) => rooms.map((r, i) => ({ ...r, polygonMm: asPx[i].map((p) => ({ x: p.x * s, y: p.y * s })) }));
+  const bedsAt = (s) => beds.map((b) => ({ ...b, centre: { x: b.centre.x / truePx * s, y: b.centre.y / truePx * s }, lengthMm: b.lengthMm / truePx * s, widthMm: b.widthMm / truePx * s }));
+  const count = (s) => Planner.generateLayout(atScale(s), bedsAt(s), rules, { snapGridMm: 100 }).fixtures.length;
+
+  const openPlan = atScale(est.mmPerPx).find((r) => r.name === 'Open Plan K/D/L');
+  assert.ok(Math.abs(Planner.Geo.areaM2(openPlan.polygonMm) - 30.9) < 1.2);
+  assert.equal(count(est.mmPerPx), count(truePx));
+  assert.notEqual(count(25), count(truePx), 'a guessed scale gives different counts');
+});

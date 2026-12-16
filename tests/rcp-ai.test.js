@@ -150,3 +150,42 @@ test('no API credit is explained in plain words', async () => {
     (err) => err.kind === 'billing'
   );
 });
+
+test('moves AI-traced room edges onto the inner faces of the drawn walls', () => {
+  // 200 x 150 field (k = 1): a room 40..160 x 30..120 inside a 4 px thick wall ring, with a door gap
+  const w = 200, h = 150, k = 1;
+  const dist = new Float32Array(w * h).fill(1e9);
+  for (let y = 26; y < 124; y++) for (let x = 36; x < 164; x++) {
+    const inRoom = x >= 40 && x < 160 && y >= 30 && y < 120;
+    const door = y < 30 && x >= 90 && x < 110;
+    if (!inRoom && !door) dist[y * w + x] = 0;
+  }
+  const field = { w, h, k, dist };
+  const guess = [{ x: 46, y: 25 }, { x: 155, y: 25 }, { x: 155, y: 126 }, { x: 46, y: 126 }];
+  const res = AI.snapRoomToWallField(guess, field, { maxShiftPx: 12 });
+  assert.equal(res.snapped, 4);
+  const xs = res.polygon.map((p) => p.x), ys = res.polygon.map((p) => p.y);
+  assert.ok(Math.abs(Math.min(...xs) - 39.5) <= 1 && Math.abs(Math.max(...xs) - 159.5) <= 1);
+  assert.ok(Math.abs(Math.min(...ys) - 29.5) <= 1 && Math.abs(Math.max(...ys) - 119.5) <= 1);
+
+  // Far beyond the allowed shift: leave the outline alone
+  const far = [{ x: 70, y: 60 }, { x: 120, y: 60 }, { x: 120, y: 90 }, { x: 70, y: 90 }];
+  assert.deepEqual(AI.snapRoomToWallField(far, field, { maxShiftPx: 12 }).polygon, far);
+});
+
+test('keeps the bed head side an AI app reports', () => {
+  const bed = AI.bedGeometryFromNormalized({ centre: [0.5, 0.5], widthNorm: 0.1, heightNorm: 0.2, headSide: 'Bottom' }, 1000, 1000);
+  assert.equal(bed.headSide, 'bottom');
+  assert.equal(AI.bedGeometryFromNormalized({ centre: [0.5, 0.5], widthNorm: 0.1, heightNorm: 0.2, headSide: 'nowhere' }, 1000, 1000).headSide, undefined);
+});
+
+test('keeps the floor area an AI read from the drawing for each room', () => {
+  const r = AI.sanitizeFloorPlanResult({
+    rooms: [
+      { name: 'Bedroom 1', roomType: 'Bedroom', labelAreaM2: 14.2, polygon: [[0.1, 0.1], [0.4, 0.1], [0.4, 0.4], [0.1, 0.4]] },
+      { name: 'Hall', roomType: 'Hall', polygon: [[0.5, 0.1], [0.9, 0.1], [0.9, 0.3], [0.5, 0.3]] }
+    ]
+  }, ['Bedroom', 'Hall']);
+  assert.equal(r.rooms[0].labelAreaM2, 14.2);
+  assert.equal(r.rooms[1].labelAreaM2, undefined);
+});

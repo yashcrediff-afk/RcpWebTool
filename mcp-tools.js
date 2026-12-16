@@ -7,6 +7,7 @@ const ROOM_SCHEMA = {
   properties: {
     name: { type: 'string', description: 'Room label from the drawing, e.g. "Bedroom 1", "Open Plan K/D/L"' },
     roomType: { type: 'string', description: 'One of the allowed room types returned by rcp_get_plan' },
+    labelAreaM2: { type: 'number', description: 'Only if the drawing writes this room\'s floor area (e.g. "12.5 m²"): that number in m² (sq ft x 0.0929). Never estimate it. Used to set the real scale.' },
     polygon: {
       type: 'array',
       description: 'Room outline as [x,y] points normalized 0..1 of the plan image (0,0 = top-left). 4 points for rectangles, 6+ for L/U shapes. Trace along the inner face of the walls; rooms must not overlap.',
@@ -108,12 +109,24 @@ function instructions(mode) {
     'Steps: rcp_get_plan (look at the image), then rcp_place_rooms with every room traced, check the returned preview and fix rooms if needed, and rcp_export when the user wants the PDF/PNG.';
 }
 
+// Areas and fitting counts are only real with a measured scale: tell the AI app what it must send
+function scaleAdvice(source) {
+  const s = String(source || '');
+  if (s === 'user' || s === 'labels') return 'Scale: measured (' + (s === 'user' ? 'set by the user' : 'from the room areas written on the drawing') + '). Do not send a scale.';
+  const ask = 'Wherever the drawing writes a room\'s floor area (e.g. "12.5 m²"), give it as labelAreaM2 for that room: the tool then sets the real scale itself. ' +
+    'Also, if a dimension line with a printed length (e.g. "3600") or a scale bar is readable, send scale {p1, p2, mm} with its two ends.';
+  if (s === 'pdf' || s === 'ai') return 'Scale: taken from the drawing; confirm it. ' + ask;
+  return 'SCALE NOT MEASURED: room areas and fitting counts will be wrong until it is. ' + ask;
+}
+
 function planText(p) {
   return [
     `Plan: ${p.name || 'plan'} (${p.width}x${p.height}px, ${p.mmPerPx ? Number(p.mmPerPx).toFixed(2) : '?'} mm/px${p.hasExactScale ? ', exact PDF scale' : ''}).`,
+    scaleAdvice(p.scaleSource),
     `Allowed roomType values: ${(p.roomTypes || []).join(', ')}.`,
     'Coordinates: normalized [x,y] 0..1 of this image, [0,0] top-left (use the 0.1 dashed reference grid & edge ticks for accuracy). Trace EVERY enclosed room across the ENTIRE building footprint from top to bottom STRICTLY along its INNER wall faces (rectangles = 4 points; L/U rooms = 6+ points). NEVER skip large unlabeled Living / Kitchen / Dining areas (often at the bottom/side wrapping around a Terrace/Balcony with 6+ points). NEVER include exterior walls, partition thickness, or balconies inside Living / K/D/L. Rooms must not overlap. Use "Hall" for apartment hallways, trace balconies/terraces separately as "External", and do not trace title blocks, notes or legends.',
-    'Then call rcp_place_rooms with ALL rooms (and every bed shown: centre [x,y], widthNorm, heightNorm, headSide). Bathrooms/WCs/En-suites never get ceiling lights (only 1 centered Extract Diffuser); the tool applies all Crediff rules and rectangular light grids automatically. After calling rcp_place_rooms, inspect the preview image carefully: if any interior area (especially Living / K/D/L) was missed or overlaps a wall/balcony, fix it and call rcp_place_rooms again.',
+    'The tool moves each traced edge onto the nearest wall face drawn on the plan (up to ~450 mm), so give every room and its correct roomType, keep rooms that share a wall on the same coordinate, and give 3-decimal coordinates; perfect wall lines are not needed. ' +
+    'Then call rcp_place_rooms with ALL rooms (and every bed shown: centre [x,y], widthNorm, heightNorm, and headSide = the side of the bed where the headboard/pillows are, usually against a wall). Bathrooms/WCs/En-suites never get ceiling lights (only 1 centered Extract Diffuser); the tool applies all Crediff rules and rectangular light grids automatically. After calling rcp_place_rooms, inspect the preview image carefully: if any interior area (especially Living / K/D/L) was missed or overlaps a wall/balcony, fix it and call rcp_place_rooms again.',
     Array.isArray(p.pdfTextHints) && p.pdfTextHints.length > 0 ? `PDF text labels [0..1]: ${JSON.stringify(p.pdfTextHints)}` : '',
     p.specMode ? `Spec mode: ${p.specMode}.` : ''
   ].filter(Boolean).join('\n');
@@ -130,8 +143,13 @@ function summaryText(r) {
   for (const rm of r.rooms) {
     lines.push(`- ${rm.name} (${rm.type}, ${rm.areaM2} m2): Lights ${rm.lights}, Diffusers ${rm.diffusers}, Sprinklers ${rm.sprinklers}, Detectors ${rm.detectors}`);
   }
+  if (r.roomsSnappedToWalls) lines.push(`${r.roomsSnappedToWalls} room outline(s) were moved onto the wall faces drawn on the plan; check the preview.`);
   if (r.issues && r.issues.length) lines.push('Issues: ' + r.issues.slice(0, 12).join(' | '));
-  if (r.scaleMmPerPx) lines.push(`Scale: ${Number(r.scaleMmPerPx).toFixed(2)} mm/px`);
+  if (r.scaleMmPerPx) {
+    const src = { user: 'set by the user', labels: 'from the room areas on the drawing', ai: 'from a dimension on the drawing', pdf: 'from the 1:N on the sheet', 'ai-estimated': 'ESTIMATED', bed: 'ESTIMATED from bed size', guess: 'GUESSED' }[r.scaleSource] || '';
+    lines.push(`Scale: ${Number(r.scaleMmPerPx).toFixed(2)} mm/px${src ? ' (' + src + ')' : ''}`);
+    if (['ai-estimated', 'bed', 'guess'].includes(r.scaleSource)) lines.push('Areas and counts are approximate: send labelAreaM2 for rooms that show their area, or a scale from a dimension line, and place again.');
+  }
   return lines.join('\n');
 }
 

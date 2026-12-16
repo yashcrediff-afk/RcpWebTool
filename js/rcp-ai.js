@@ -589,6 +589,7 @@
       '   - Do NOT merge a Balcony / Terrace / Patio (sliding doors, exterior railings, decking) into Living / K/D/L; trace outdoor spaces separately as "External" (0 ceiling fittings).',
       '   - Do NOT double-count open-plan K/D/L (trace it as one combined Living polygon).',
       '   - Use exact room label from the drawing (e.g. "Bedroom 1", "En-suite", "Open Plan K/D/L", "Utility", "Hallway", "Balcony").',
+      '   - If the drawing writes the room\'s floor area (e.g. "12.5 m²", "12.5 sq m", "135 sq ft"), copy it as labelAreaM2 in m² (convert sq ft x 0.0929). Leave it out when no area is written; never estimate it.',
       `   - Map each room to the closest allowed roomType (use "Hall" for apartment internal hallways/foyers, reserve "Corridor" for common building corridors): ${roomTypes.join(', ')}`,
       '2. BEDS: Detect every bed rectangle shown in bedrooms: centre [x,y], horizontal extent widthNorm (left-to-right fraction of image), vertical extent heightNorm (top-to-bottom fraction of image), and headSide ("top"|"bottom"|"left"|"right" where pillows are).',
       '3. SCALE: If a numeric dimension (e.g. "3600", "4.2m", "12\'-0\"") or scale bar is visible, set scaleCalibration.found=true with exact two endpoints [p1, p2] and real distance in mm (convert meters/feet to mm).',
@@ -598,7 +599,7 @@
       'Return JSON matching this exact schema:',
       '{',
       '  "scaleCalibration": { "found": true, "confidence": "high", "p1": [0.1, 0.2], "p2": [0.3, 0.2], "mm": 3500, "note": "Width 3500mm" },',
-      '  "rooms": [ { "name": "Master Bedroom", "roomType": "Bedroom", "polygon": [[0.08,0.10],[0.42,0.10],[0.42,0.48],[0.08,0.48]] } ],',
+      '  "rooms": [ { "name": "Master Bedroom", "roomType": "Bedroom", "labelAreaM2": 14.2, "polygon": [[0.08,0.10],[0.42,0.10],[0.42,0.48],[0.08,0.48]] } ],',
       '  "beds": [ { "centre": [0.22, 0.28], "widthNorm": 0.16, "heightNorm": 0.13, "headSide": "left" } ]',
       '}'
     ].join('\n');
@@ -845,10 +846,12 @@
         });
         if (isDup) continue;
 
+        const labelAreaM2 = Number(r.labelAreaM2 ?? r.areaM2);
         rooms.push({
           name,
           roomType: matchedType,
-          polygon: pts
+          polygon: pts,
+          ...(labelAreaM2 > 0.5 && labelAreaM2 < 2000 ? { labelAreaM2 } : {})
         });
         if (rooms.length >= 40) break;
       }
@@ -984,7 +987,9 @@
       },
       lengthPx: Math.max(horizontalPx, verticalPx),
       widthPx: Math.min(horizontalPx, verticalPx),
-      angleRad: horizontal ? 0 : Math.PI / 2
+      angleRad: horizontal ? 0 : Math.PI / 2,
+      // Which end the headboard is on (against the wall), when the AI says so
+      ...(['top', 'bottom', 'left', 'right'].includes(String(bed.headSide || '').toLowerCase()) ? { headSide: String(bed.headSide).toLowerCase() } : {})
     };
   }
 
@@ -1343,8 +1348,116 @@
     return { summary: parsed.summary || 'AI layout checked & applied.', fixtures: candidateFixtures };
   }
 
+  // Moves each straight edge of an AI-traced room onto the inner face of the nearest wall drawn on the plan.
+  // AI apps estimate outlines by eye from a scaled image, so edges are often a few hundred mm off: inside the
+  // wall, into the next room or short of it. polyPx: [{x,y}] in plan px. field: { w, h, k, dist } where dist is
+  // 0 on wall pixels (plan px * k = field px). Returns { polygon, snapped } (polygon unchanged when unsure).
+  function snapRoomToWallField(polyPx, field, opts = {}) {
+    const keep = { polygon: polyPx, snapped: 0 };
+    if (!field || !field.dist || !Array.isArray(polyPx) || polyPx.length < 4) return keep;
+    const { w, h, k, dist } = field;
+    const P = polyPx.map((p) => ({ x: p.x * k, y: p.y * k }));
+    const n = P.length;
+    const isH = (a, b) => Math.abs(a.y - b.y) < 1 && Math.abs(a.x - b.x) >= 1;
+    const isV = (a, b) => Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) >= 1;
+    for (let i = 0; i < n; i++) {
+      const a = P[i], b = P[(i + 1) % n];
+      if (!isH(a, b) && !isV(a, b)) return keep; // only orthogonal outlines
+    }
+    const inside = (x, y) => {
+      let ins = false;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const xi = P[i].x, yi = P[i].y, xj = P[j].x, yj = P[j].y;
+        if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-12) + xi) ins = !ins;
+      }
+      return ins;
+    };
+    const area = (pts) => {
+      let s = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i], b = pts[(i + 1) % pts.length];
+        s += a.x * b.y - b.x * a.y;
+      }
+      return Math.abs(s) / 2;
+    };
+    const wallAt = (x, y) => {
+      const xi = Math.round(x), yi = Math.round(y);
+      if (xi < 0 || yi < 0 || xi >= w || yi >= h) return false;
+      return dist[yi * w + xi] <= 0.5;
+    };
+    let tol = Math.max(6, Math.round(opts.tolFrac != null ? opts.tolFrac * Math.max(w, h) : 0.02 * Math.max(w, h)));
+    // Never move an edge further than this (plan px), e.g. ~450 mm, so furniture lines far inside are ignored
+    if (opts.maxShiftPx > 0) tol = Math.max(3, Math.round(opts.maxShiftPx * k));
+
+    // Per edge: fixed coordinate (y for horizontal, x for vertical)
+    const coord = [];
+    let snapped = 0;
+    for (let i = 0; i < n; i++) {
+      const a = P[i], b = P[(i + 1) % n];
+      const horiz = isH(a, b);
+      const c0 = horiz ? a.y : a.x;
+      const lo = horiz ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
+      const hi = horiz ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
+      const len = hi - lo;
+      // Outward direction: the side of the edge midpoint that is outside the room
+      const mid = (lo + hi) / 2;
+      const probe = Math.min(3, len / 4);
+      const outSign = horiz ? (inside(mid, c0 + probe) ? -1 : 1) : (inside(c0 + probe, mid) ? -1 : 1);
+      if (len < 4) {
+        coord.push(c0);
+        continue;
+      }
+      const samples = [];
+      const ns = Math.max(8, Math.min(80, Math.round(len / 3)));
+      for (let s = 0; s < ns; s++) samples.push(lo + len * (0.1 + (0.8 * s) / (ns - 1)));
+      const cov = new Map();
+      const coverage = (d) => {
+        if (cov.has(d)) return cov.get(d);
+        const c = c0 + outSign * d;
+        let hit = 0;
+        for (const t of samples) if (horiz ? wallAt(t, c) : wallAt(c, t)) hit++;
+        const v = hit / samples.length;
+        cov.set(d, v);
+        return v;
+      };
+      // Inner wall face: wall line at d, open floor just inside it (d - 1)
+      let best = null;
+      // Mostly-solid wall first; then a short wall that is largely a doorway (less wall, but clean floor inside)
+      for (const [need, open] of [[0.5, 0.3], [0.22, 0.06]]) {
+        for (let d = -tol; d <= tol; d++) {
+          if (coverage(d) >= need && coverage(d - 1) < open) {
+            if (best === null || Math.abs(d) < Math.abs(best)) best = d;
+          }
+        }
+        if (best !== null) break;
+      }
+      if (best === null) {
+        coord.push(c0);
+      } else {
+        coord.push(c0 + outSign * (best - 0.5));
+        if (Math.abs(best - 0.5) > 0.75) snapped++;
+      }
+    }
+    // Rebuild corners: vertex i joins edge i-1 and edge i (one horizontal, one vertical)
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const prev = (i - 1 + n) % n;
+      const a = P[i], b = P[(i + 1) % n];
+      const horizHere = isH(a, b);
+      out.push(horizHere ? { x: coord[prev], y: coord[i] } : { x: coord[i], y: coord[prev] });
+    }
+    for (let i = 0; i < n; i++) {
+      const a = out[i], b = out[(i + 1) % n];
+      if (Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1) return keep;
+    }
+    const ratio = area(out) / Math.max(1, area(P));
+    if (!(ratio > 0.6 && ratio < 1.5)) return keep;
+    return { polygon: out.map((p) => ({ x: p.x / k, y: p.y / k })), snapped };
+  }
+
   CrediffRcp.AI = {
     PROVIDERS,
+    snapRoomToWallField,
     AiError,
     checkKeyFormat,
     verifyConnection,

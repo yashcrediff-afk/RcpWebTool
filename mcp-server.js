@@ -110,8 +110,13 @@ async function requirePage({ needPlan = true } = {}) {
   if (!st.pageConnected) {
     throw new Error('The RCP Web Tool page did not open. Open ' + BASE + ' in your browser and try again.');
   }
+  // After a server restart the open page sends its plan again within a few seconds: wait for it
+  for (let i = 0; i < 20 && needPlan && !st.hasPlan; i++) {
+    await sleep(500);
+    st = await call('GET', '/api/bridge/status');
+  }
   if (needPlan && !st.hasPlan) {
-    throw new Error('No plan is loaded yet. Use rcp_open_plan with the full path of the PDF/image, or click "Upload PDF / Image" in the tool.');
+    throw new Error('No plan is loaded in the Crediff RCP page (' + BASE + '). If a plan shows on screen, press Ctrl+F5 on that page and load the plan again; otherwise click "Upload PDF / Image" there, or use rcp_open_plan with the full path of the PDF/image.');
   }
   return st;
 }

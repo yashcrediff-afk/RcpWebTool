@@ -6,6 +6,7 @@
 
   const state = {
     ruleSet: Rules.starterSet(),
+    scaleSource: 'guess',
     baseCanvas: document.createElement('canvas'),
     hasPlan: false,
     fileName: 'rcp-plan',
@@ -63,6 +64,7 @@
   function cloneSnapshot() {
     return {
       mmPerPx: state.mmPerPx,
+      scaleSource: state.scaleSource,
       rooms: JSON.parse(JSON.stringify(state.rooms)),
       beds: JSON.parse(JSON.stringify(state.beds)),
       fixtures: JSON.parse(JSON.stringify(state.fixtures))
@@ -79,6 +81,7 @@
     if (state.undoStack.length === 0) return;
     const prev = state.undoStack.pop();
     state.mmPerPx = prev.mmPerPx;
+    if (prev.scaleSource) state.scaleSource = prev.scaleSource;
     state.rooms = prev.rooms;
     state.beds = prev.beds;
     state.fixtures = prev.fixtures;
@@ -111,7 +114,8 @@
       centre: { x: b.centrePx.x * s, y: b.centrePx.y * s },
       lengthMm: b.lengthPx * s,
       widthMm: b.widthPx * s,
-      angleRad: b.angleRad || 0
+      angleRad: b.angleRad || 0,
+      headSide: b.headSide || ''
     }));
   }
 
@@ -126,8 +130,10 @@
       const pxDist = Math.hypot(dx, dy);
       const isEstimated = res.scaleCalibration.confidence === 'estimated';
       // Keep exact 1:N PDF scale over AI guesses; allow explicit numeric dimensions from AI
-      if (pxDist > 10 && (!state.hasExactPdfScale || !isEstimated)) {
+      const measured = state.scaleSource === 'user' || state.scaleSource === 'labels';
+      if (pxDist > 10 && !measured && (!state.hasExactPdfScale || !isEstimated)) {
         state.mmPerPx = res.scaleCalibration.mm / pxDist;
+        state.scaleSource = isEstimated ? 'ai-estimated' : 'ai';
         const note = res.scaleCalibration.note ? ` (${res.scaleCalibration.note})` : '';
         const conf = isEstimated ? ' — estimated, verify with 2-Click Set' : '';
         setStatus(`AI set scale: ${state.mmPerPx.toFixed(2)} mm/px${note}${conf}`);
@@ -149,8 +155,24 @@
           name: r.name || `Room ${nextRoomNum}`,
           rcpType: r.roomType && state.ruleSet.roomTypes.includes(r.roomType) ? r.roomType : null,
           skipped: false,
+          labelAreaM2: Number(r.labelAreaM2) > 0 ? Number(r.labelAreaM2) : undefined,
           polygonPx: r.polygon.map(([nx, ny]) => ({ x: nx * W, y: ny * H }))
         }));
+      // AI outlines are estimated by eye: move each edge onto the inner face of the wall drawn on the plan
+      state.lastSnapCount = 0;
+      if (options.snapToWalls !== false && state.mmPerPx > 0) {
+        let field = null;
+        try { field = currentWallField(); } catch { field = null; }
+        if (field) {
+          for (const rm of newRooms) {
+            const res = AI.snapRoomToWallField(rm.polygonPx, field, { maxShiftPx: 450 / state.mmPerPx });
+            if (res.snapped > 0) {
+              rm.polygonPx = res.polygon;
+              state.lastSnapCount++;
+            }
+          }
+        }
+      }
       if (mergeRegion && state.rooms.length > 0) {
         const kept = state.rooms.filter((rm) => !inMerge(Planner.Geo.centroid(rm.polygonPx)));
         state.rooms = kept.concat(newRooms);
@@ -174,13 +196,15 @@
       }
       // Guard against wildly inflated/tiny scales using detected double bed dimensions (~2000 mm)
       const isEstimated = !res.scaleCalibration?.found || res.scaleCalibration.confidence === 'estimated';
-      if (!state.hasExactPdfScale && newBeds.length > 0) {
+      const knownScale = ['user', 'labels', 'pdf', 'ai'].includes(state.scaleSource);
+      if (!state.hasExactPdfScale && !knownScale && newBeds.length > 0) {
         const bedLens = newBeds.map((b) => Math.max(b.lengthPx, b.widthPx)).filter((v) => v > 25).sort((a, b) => a - b);
         if (bedLens.length > 0) {
           const medPx = bedLens[Math.floor(bedLens.length / 2)];
           const curMm = medPx * state.mmPerPx;
           if (curMm > 2550 || curMm < 1450 || (isEstimated && (curMm > 2400 || curMm < 1550))) {
             state.mmPerPx = 2000 / medPx;
+            state.scaleSource = 'bed';
             setStatus(`Adjusted scale from bed size (${state.mmPerPx.toFixed(2)} mm/px) — verify with 2-Click Set if needed.`);
           }
         }
@@ -659,13 +683,53 @@
     return { w, h, k, dist };
   }
 
-  // true when a point (plan mm) is closer than WALL_CLEAR_MM to a wall line on the drawing
-  function isOnWall(pMm) {
+  // Scale sources, best first: 'user' (2-Click Set / typed), 'labels' (room areas written on the drawing),
+  // 'ai' (AI measured a dimension line), 'pdf' (1:N printed on the sheet), 'ai-estimated', 'bed', 'guess'
+  function scaleIsMeasured() {
+    return ['user', 'labels', 'ai', 'pdf'].includes(state.scaleSource);
+  }
+
+  // Sets the real scale from the room areas written on the plan (PDF text inside each room, or the area an AI read
+  // from the image). Returns a short note for the status bar, or ''.
+  function calibrateScaleFromAreaLabels() {
+    if (state.scaleSource === 'user' || !state.rooms.length) return '';
+    const W = state.baseCanvas.width || 1, H = state.baseCanvas.height || 1;
+    const samples = state.rooms.filter((r) => !r.skipped && r.polygonPx && r.polygonPx.length >= 3).map((r) => {
+      const norm = r.polygonPx.map((p) => ({ x: p.x / W, y: p.y / H }));
+      const inside = (state.pdfTextHints || [])
+        .filter((t) => Planner.Geo.pointInPolygon({ x: t.x, y: t.y }, norm))
+        .sort((a, b) => a.y - b.y || a.x - b.x)
+        .map((t) => t.text)
+        .join(' ');
+      const labels = Planner.parseAreaLabelsM2(inside);
+      if (!labels.length && r.labelAreaM2 > 0) labels.push(r.labelAreaM2);
+      return { areaPx: Math.abs(Planner.Geo.polygonAreaSigned(r.polygonPx)), labelsM2: labels };
+    });
+    const est = Planner.scaleFromAreaLabels(samples);
+    if (!est) return '';
+    // One labelled room only: use it when nothing measured is known, never against a printed 1:N scale
+    if (est.single && scaleIsMeasured()) return '';
+    const prev = state.mmPerPx, prevSource = state.scaleSource;
+    if (Math.abs(est.mmPerPx / prev - 1) < 0.015 && prevSource === 'labels') return '';
+    state.mmPerPx = Number(est.mmPerPx.toFixed(3));
+    state.scaleSource = 'labels';
+    const off = Math.abs(est.mmPerPx / prev - 1);
+    const why = prevSource === 'pdf' && off > 0.05 ? ' (the 1:N on the sheet did not match this print size)' : '';
+    return `Scale set from the room areas written on the drawing (${est.rooms} room${est.rooms === 1 ? '' : 's'} agree): ${state.mmPerPx.toFixed(2)} mm/px${why}.`;
+  }
+
+  function currentWallField() {
     const key = [state.fileName, state.baseCanvas.width, state.baseCanvas.height, state.pageIndex || 0].join('|');
     if (key !== wallFieldKey) {
       wallFieldKey = key;
       wallField = buildWallField();
     }
+    return wallField;
+  }
+
+  // true when a point (plan mm) is closer than WALL_CLEAR_MM to a wall line on the drawing
+  function isOnWall(pMm) {
+    currentWallField();
     if (!wallField || !(state.mmPerPx > 0)) return false;
     const f = wallField;
     const x = Math.round((pMm.x / state.mmPerPx) * f.k), y = Math.round((pMm.y / state.mmPerPx) * f.k);
@@ -682,6 +746,7 @@
       const found = await autoFindRooms();
       if (!found || state.rooms.length === 0) return;
     }
+    const scaleNote = calibrateScaleFromAreaLabels();
     const rMm = roomsInMm();
     const bMm = bedsInMm();
     const res = Planner.generateLayout(rMm, bMm, state.ruleSet, {
@@ -699,6 +764,8 @@
     draw();
     setStatus(
       `Placed ${res.fixtures.length} fittings across ${state.rooms.length} room(s). Issues: ${res.issues.length}.` +
+        (scaleNote ? ' ' + scaleNote : '') +
+        (scaleIsMeasured() ? '' : ' Areas and fitting counts are approximate: the scale is not measured yet. Click 2-Click Set on a known dimension (e.g. a dimension line or a 900 mm door).') +
         (state.lastGuess ? ` New room set as ${state.lastGuess}: change its type in the Rooms list if that is wrong.` : '')
     );
     state.lastGuess = null;
@@ -757,6 +824,7 @@
           height: H,
           mmPerPx: state.mmPerPx,
           hasExactScale: !!state.hasExactPdfScale,
+          scaleSource: state.scaleSource || 'guess',
           roomTypes: state.ruleSet.roomTypes,
           specMode: state.specMode,
           pdfTextHints: croppedHints.slice(0, 120),
@@ -786,6 +854,8 @@
         rooms,
         totalFittings: (state.fixtures || []).length,
         issueCount: (state.issues || []).length,
+        roomsSnappedToWalls: state.lastSnapCount || 0,
+        scaleSource: state.scaleSource || 'guess',
         issues: (state.issues || []).slice(0, 12).map((i) => (typeof i === 'string' ? i : i.message || i.text || JSON.stringify(i))),
         scaleMmPerPx: state.mmPerPx
       };
@@ -917,8 +987,15 @@
       for (;;) {
         try {
           const vis = document.visibilityState === 'visible' ? '1' : '0';
-          const r = await fetch(`/api/bridge/poll?wait=20000&clientId=${encodeURIComponent(clientId)}&visible=${vis}`, { cache: 'no-store' });
+          const has = state.hasPlan ? '1' : '0';
+          const r = await fetch(`/api/bridge/poll?wait=20000&clientId=${encodeURIComponent(clientId)}&visible=${vis}&has=${has}`, { cache: 'no-store' });
           const j = await r.json();
+          // The RCP server restarted (new code, PC woke up...) and lost the plan: send it again
+          if (j.hasPlan === false && state.hasPlan) {
+            lastSig = '';
+            await pushPlan();
+            if (!j.command) await sleep(500);
+          }
           if (j.command) await handle(j.command);
         } catch {
           await sleep(3000);
@@ -1125,7 +1202,6 @@
         const room = state.rooms[idx];
         const rMm = rMmList[idx];
         const match = state.ruleSet.match(rMm, bMmList, Planner.Geo);
-        const area = Planner.Geo.areaM2(rMm.polygonMm);
         const selected = room.id === state.selectedRoomId;
 
         ctx.save();
@@ -1146,7 +1222,8 @@
         const roomW = bPx.maxX - bPx.minX;
         const fontPx = Math.max(9, Math.min(13, Math.round(11 / Math.max(0.85, state.zoom))));
         ctx.font = `600 ${fontPx}px sans-serif`;
-        let tagText = `${room.name || 'Room'} (${area.toFixed(1)} m²)`;
+        // Room name only on the plan (the area is in the Rooms list)
+        let tagText = room.name || 'Room';
         if (ctx.measureText(tagText).width > roomW - 14) {
           tagText = room.name || 'Room';
         }
@@ -1320,7 +1397,8 @@
 
       const areaLbl = document.createElement('span');
       areaLbl.className = 'room-area-txt';
-      areaLbl.textContent = `${area.toFixed(1)} m²`;
+      areaLbl.textContent = `${scaleIsMeasured() ? '' : '≈'}${area.toFixed(1)} m²`;
+      if (!scaleIsMeasured()) areaLbl.title = 'Approximate: the scale is not measured yet. Use 2-Click Set on a known dimension.';
 
       const delBtn = document.createElement('button');
       delBtn.className = 'danger';
@@ -1454,6 +1532,7 @@
         URL.revokeObjectURL(url);
         state.hasPlan = true;
         state.mmPerPx = Math.max(2, Math.min(25, Number((12000 / Math.max(img.naturalWidth, img.naturalHeight)).toFixed(2))));
+        state.scaleSource = 'guess';
         $('dropEmpty').classList.add('hidden');
         fitToViewport();
         updateAllPanels();
@@ -1515,9 +1594,11 @@
     if (detectedRatio > 0) {
       state.mmPerPx = Number(((detectedRatio * 25.4) / (72 * targetScale)).toFixed(3));
       state.hasExactPdfScale = true;
+      state.scaleSource = 'pdf';
     } else {
       state.hasExactPdfScale = false;
       state.mmPerPx = Math.max(2, Math.min(25, Number((12000 / Math.max(state.baseCanvas.width, state.baseCanvas.height)).toFixed(2))));
+      state.scaleSource = 'guess';
     }
     $('dropEmpty').classList.add('hidden');
     $('lblPageInfo').textContent = `Page ${idx + 1}/${state.pageCount}`;
@@ -1535,6 +1616,7 @@
     $('pdfPageWrap').style.display = 'none';
     state.fileName = 'sample-apartment-rcp';
     state.mmPerPx = 10; // 1 px = 10 mm => 1200x800 px = 12.0m x 8.0m
+    state.scaleSource = 'user';
     state.baseCanvas.width = 1200;
     state.baseCanvas.height = 800;
     const ctx = state.baseCanvas.getContext('2d');
@@ -1719,6 +1801,7 @@
       const val = Number($('inpMmPerPx').value);
       if (val > 0) {
         state.mmPerPx = val;
+        state.scaleSource = 'user';
         if (state.rooms.length > 0) runGenerate();
         else updateAllPanels();
       }
@@ -1775,6 +1858,7 @@
         version: 1,
         fileName: state.fileName,
         mmPerPx: state.mmPerPx,
+        scaleSource: state.scaleSource,
         ceilingMm: state.ceilingMm,
         snapGridMm: state.snapGridMm,
         rooms: state.rooms,
@@ -1799,7 +1883,10 @@
         const data = JSON.parse(await f.text());
         pushUndo();
         if (data.rulesCsv) state.ruleSet = Rules.parseRulesCsv(data.rulesCsv, 'project-rules.csv');
-        if (data.mmPerPx > 0) state.mmPerPx = data.mmPerPx;
+        if (data.mmPerPx > 0) {
+          state.mmPerPx = data.mmPerPx;
+          state.scaleSource = data.scaleSource || 'user';
+        }
         if (data.ceilingMm > 0) { state.ceilingMm = data.ceilingMm; $('inpCeilingMm').value = data.ceilingMm; }
         state.snapGridMm = Number(data.snapGridMm) > 0 ? Number(data.snapGridMm) : 100;
         $('selSnapMm').value = String(state.snapGridMm);
@@ -2606,6 +2693,7 @@
       const mm = Number($('inpScaleMm').value);
       if (mm > 0 && state.pendingScalePxDist > 1) {
         state.mmPerPx = mm / state.pendingScalePxDist;
+        state.scaleSource = 'user';
         closeModal('scaleModal');
         state.scalePtsPx = [];
         setTool('select');
